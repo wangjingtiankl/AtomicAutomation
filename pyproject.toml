@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "humanops"
+version = "0.2.0"
+description = "Reusable human-like GUI automation kernel with local perception, pluggable input backends, and statistical QA."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "opencv-python>=4.8",
+]
+
+[project.optional-dependencies]
+pyautogui = ["pyautogui>=0.9.54"]
+uia = ["uiautomation>=2.0.18; platform_system == 'Windows'"]
+ocr = ["rapidocr>=2.0.0", "rapidfuzz>=3.0.0"]
+fast-capture = ["mss>=9.0.1"]
+ime = ["pypinyin>=0.50.0"]
+qa = ["pynput>=1.7.6", "matplotlib>=3.7", "scipy>=1.10"]
+dev = ["pytest>=7.4", "ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+include = ["humanops*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]

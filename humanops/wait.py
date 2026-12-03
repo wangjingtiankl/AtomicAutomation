@@ -1,24 +1,14 @@
-"""Human-paced waiting and searching.
-
-Real people don't poll at fixed intervals: they check often at first,
-back off as they wait, and fidget when it drags. And they don't teleport
-to a control that isn't where they expected — they sweep the area.
-"""
+"""Human-paced waiting and searching, with optional content-aware reading dwell."""
 
 import time
 
-from ._backend import move_to as _move_to, position as _position
-from ._random import chance, spread
+from ._persona import tempo as _tempo
+from ._random import chance, lognormal, spread
 from .mouse import human_move_to, nudge
 
 
 def human_wait_for(predicate, *, max_seconds=30, fidget_after=5.0):
-    """Block until *predicate()* is truthy.
-
-    Patience curve: first checks come 150-300ms apart, the interval then
-    stretches up to ~2s. Past *fidget_after* seconds there's an occasional
-    tiny cursor twitch. Raises TimeoutError if *max_seconds* elapses.
-    """
+    """Block until *predicate()* is truthy using a human patience curve."""
     interval = spread(0.15, 0.3)
     waited = 0.0
     while waited < max_seconds:
@@ -33,12 +23,7 @@ def human_wait_for(predicate, *, max_seconds=30, fidget_after=5.0):
 
 
 def human_find(locate, *, approx=None, sweeps=3):
-    """Find a target via *locate() -> (x, y) | None*, with human sweep.
-
-    Checks first; if the target isn't there, drifts toward *approx* (the
-    general area where it was expected) and sweeps around it a few times
-    before re-checking. Returns the coordinates or None after *sweeps*.
-    """
+    """Find a target via *locate() -> (x, y) | Target | None* with eye-first sweep."""
     pos = locate()
     if pos:
         return pos
@@ -53,3 +38,36 @@ def human_find(locate, *, approx=None, sweeps=3):
         if pos:
             return pos
     return None
+
+
+def human_read_pause(doc_or_chars, *, chars_per_sec=14.0, max_seconds=12.0):
+    """Pause proportionally to visible content density (either a ``layout.parse``
+    result or a character count), linking visual load to session pacing."""
+    if isinstance(doc_or_chars, dict):
+        chars = _count_doc_chars(doc_or_chars)
+    elif hasattr(doc_or_chars, "to_dict"):
+        chars = _count_doc_chars(doc_or_chars.to_dict())
+    else:
+        chars = int(doc_or_chars or 0)
+    median = min(max_seconds, max(0.35, (chars / max(1.0, chars_per_sec)) * _tempo()))
+    dwell = lognormal(median, 0.35, minimum=0.25)
+    time.sleep(min(max_seconds * 1.3, dwell))
+    return dwell
+
+
+def _count_doc_chars(doc):
+    total = 0
+
+    def walk(nodes):
+        nonlocal total
+        for n in nodes:
+            for l in n.get("lines") or []:
+                total += len(l.get("text", ""))
+            for r in n.get("rows") or []:
+                for c in r.get("cells") or []:
+                    total += len(c.get("text", ""))
+            for k in ("children", "attached", "items"):
+                walk(n.get(k) or [])
+
+    walk(doc.get("blocks") or [])
+    return total

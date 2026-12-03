@@ -1,37 +1,44 @@
-"""Session-level rhythm: natural start times, fatigue, task gaps, distraction.
-
-A ``Session`` models one sitting of work. Action modules read its
-``fatigue()`` slowdown, so typing and mouse movement decay naturally
-over a long sitting instead of staying machine-constant.
-"""
+"""Session-level rhythm: natural start times, non-monotonic fatigue with
+break recovery, day-to-day persona drift, task gaps, and focus-guarded
+distractions."""
 
 import datetime as _dt
+import math
 import time
 
-from ._backend import key_down as _key_down, key_up as _key_up, press as _press
+from ._backend import hold_key as _hold_key, press as _press
+from ._context import current_context
 from ._random import chance, spread
-
-_current = None
+from ._win32 import foreground_hwnd, set_foreground_hwnd
 
 
 class Session:
-    def __init__(self, *, start_hour=9, end_hour=18, lunch=(12, 13, 14)):
+    def __init__(self, *, start_hour=9, end_hour=18, lunch=(12, 13, 14),
+                 persona_drift=0.05):
         self.start_hour = start_hour
         self.end_hour = end_hour
-        self.lunch = lunch  # (lunch_start_hour, mid, lunch_end_hour)
-        self.began_at = time.time()
+        self.lunch = lunch
+        self.began_at = time.monotonic()
+        self._recovered_minutes = 0.0
+        self._persona_drift = persona_drift
+        self._base_persona = None
+
+    def record_break(self, seconds):
+        """Partial fatigue recovery after an inter-task breather."""
+        self._recovered_minutes += max(0.0, seconds / 60.0) * 0.6
 
     def fatigue(self):
-        """Slowdown multiplier: 1.0 fresh, up to ~1.45 after ~3 hours."""
-        minutes = (time.time() - self.began_at) / 60
-        return 1.0 + min(0.45, minutes / 200 * 0.45)
+        """Non-monotonic slowdown multiplier: 1.0 fresh, rising with active
+        time (modulated by a subtle ~90-min ultradian wave), partially
+        recovering after breaks, capped around ~1.45."""
+        elapsed_min = max(0.0, (time.monotonic() - self.began_at) / 60.0)
+        effective_min = max(0.0, elapsed_min - self._recovered_minutes)
+        trend = min(0.42, effective_min / 200.0 * 0.42)
+        ultradian = 0.03 * math.sin(2 * math.pi * elapsed_min / 90.0)
+        return max(0.95, 1.0 + trend + ultradian)
 
     def next_start(self, *, now=None):
-        """Sample a natural-looking next start time within working hours.
-
-        Skips past the lunch window; rolls to the next day when the
-        current time is already past working hours.
-        """
+        """Sample a natural-looking next start time within working hours."""
         now = now or _dt.datetime.now()
         day = now + _dt.timedelta(days=1) if now.hour >= self.end_hour else now
         lo = max(day.replace(hour=self.start_hour, minute=0), now)
@@ -44,42 +51,55 @@ class Session:
         return lo
 
     def inter_task_gap(self):
-        """Seconds of breather between tasks: usually short, sometimes long."""
-        return spread(20, 90) if chance(0.8) else spread(120, 420)
+        """Seconds of breather between tasks; also credits fatigue recovery."""
+        gap = spread(20, 90) if chance(0.8) else spread(120, 420)
+        self.record_break(gap)
+        return gap
 
     def maybe_distraction(self, *, probability=0.06):
-        """Occasionally alt-tab away for a few seconds, then back."""
+        """Occasionally alt-tab away for a few seconds, then verify/restore
+        the original foreground window so subsequent input never leaks."""
         if not chance(probability):
             return False
+        orig_hwnd = foreground_hwnd()
         _alt_tab_once()
-        time.sleep(spread(2, 9))
+        dwell = spread(2, 9)
+        time.sleep(dwell)
+        self.record_break(dwell)
         _alt_tab_once()
+        if orig_hwnd and foreground_hwnd() != orig_hwnd:
+            set_foreground_hwnd(orig_hwnd)
         return True
 
 
 def _alt_tab_once():
-    _key_down("alt")
-    time.sleep(0.03)
-    _press("tab")
-    _key_up("alt")
+    with _hold_key("alt"):
+        time.sleep(0.03)
+        _press("tab")
 
 
-# ---- global session binding -------------------------------------------
+# ---- active-context session binding -------------------------------------
 
 def set_session(session):
-    global _current
-    _current = session
+    ctx = current_context()
+    ctx.session = session
+    if session is not None and session._persona_drift > 0:
+        session._base_persona = ctx.persona
+        ctx.persona = ctx.persona.drifted(scale=session._persona_drift, rng=ctx.rng)
 
 
 def end_session():
-    global _current
-    _current = None
+    ctx = current_context()
+    if ctx.session is not None and ctx.session._base_persona is not None:
+        ctx.persona = ctx.session._base_persona
+    ctx.session = None
 
 
 def current():
-    return _current
+    return current_context().session
 
 
 def slowdown():
     """Fatigue multiplier applied by typing/mouse; neutral outside a session."""
-    return _current.fatigue() if _current else 1.0
+    s = current()
+    return s.fatigue() if s else 1.0

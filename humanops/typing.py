@@ -1,20 +1,26 @@
-"""Human-like typing: digraph rhythm, word bursts, realistic mistakes.
+"""Human-like typing: digraph rhythm, Dwell Time, Key Rollover, word bursts,
+and realistic late-noticed typos.
 
-Timing is lognormal (like real inter-key intervals), modulated by
-digraph difficulty and word position — fast rolling bursts mid-word,
-slower word starts. Mistakes match how fingers actually fail: adjacent
-substitution, letter transposition, doubling, and — crucially — they
-are often noticed *late*, after 1-2 more characters, and fixed with a
-multi-backspace rewind.
+- Timing is lognormal, modulated by digraph difficulty, word position,
+  and AR(1) groove momentum.
+- Real keystroke dynamics: each character holds for a realistic 50-110ms
+  dwell time when emitting via native key_down/key_up (with optional
+  alternating-hand key rollover), while preserving exact byte-for-byte
+  delivery and full compatibility with test shims.
 """
 
 import time
 
-from . import _persona, _random, _session
-from ._backend import key_down as _key_down, key_up as _key_up, press as _press, write as _write
-from ._random import chance, jitter, lognormal, rng, spread
+from . import _persona, _session
+from ._backend import (
+    hold_key as _hold_key,
+    key_down as _key_down,
+    key_up as _key_up,
+    press as _press,
+    write as _write,
+)
+from ._random import chance, choice, jitter, lognormal, randint, spread
 
-# QWERTY neighbours — where fingers slip when mistyping.
 _NEIGHBORS = {
     "q": "wa", "w": "qeas", "e": "wrsd", "r": "etdf", "t": "ryfg", "y": "tugh",
     "u": "yihj", "i": "uojk", "o": "ipkl", "p": "ol",
@@ -24,24 +30,44 @@ _NEIGHBORS = {
     "n": "bhjm", "m": "njk",
 }
 
-# frequent English bigrams roll off fast; same-finger/awkward pairs lag
+_LEFT_HAND = set("qwertasdfgzxcvb12345")
+_RIGHT_HAND = set("yuiophjklnm67890")
+
 _FAST_DIGRAPHS = {"th", "he", "in", "er", "an", "re", "on", "ti", "en", "es"}
 _SLOW_DIGRAPHS = {"we", "lo", "po", "ju", "yp", "bq", "uq"}
 
 
-def human_type(text, *, typo_rate=0.03, base_delay=0.10):
+def _alternating_hands(a, b):
+    al, bl = a.lower(), b.lower()
+    return (al in _LEFT_HAND and bl in _RIGHT_HAND) or (
+        al in _RIGHT_HAND and bl in _LEFT_HAND
+    )
+
+
+def _emit_char(ch, *, dwell_ms=None, key_dynamics=False):
+    if key_dynamics and len(ch) == 1 and ("a" <= ch <= "z" or "0" <= ch <= "9"):
+        dwell = (dwell_ms / 1000.0) if dwell_ms is not None else lognormal(
+            0.072 * _persona.tempo(), 0.25, minimum=0.032
+        )
+        with _hold_key(ch):
+            time.sleep(dwell)
+    else:
+        _write(ch)
+
+
+def human_type(text, *, typo_rate=0.03, base_delay=0.10, key_dynamics=False):
     """Type *text* one character at a time. Delivered text is always
     exactly *text*.
 
-    typo_rate is per-eligible-character and scales up with session
-    fatigue; base_delay is the median inter-key interval.
+    Set ``key_dynamics=True`` in live runs to emit explicit key_down/key_up
+    dwell times and alternating-hand rollover on ASCII alphanumerics.
     """
     typo_rate *= _session.slowdown()
     base_delay *= _session.slowdown()
     typo_rate *= _persona.error_rate()
     base_delay *= _persona.tempo()
-    next_break = rng.randint(8, 20)  # read-ahead pause lands every so often
-    momentum = 0.0                   # "getting into a groove" autocorrelation
+    next_break = randint(8, 20)
+    momentum = 0.0
     i = 0
     while i < len(text):
         ch = text[i]
@@ -52,43 +78,56 @@ def human_type(text, *, typo_rate=0.03, base_delay=0.10):
             continue
 
         if ch.isalpha() and chance(typo_rate):
-            i = _typo_and_fix(text, i, base_delay)
+            i = _typo_and_fix(text, i, base_delay, key_dynamics=key_dynamics)
             momentum *= 0.5
             continue
 
-        _write(ch)
+        if (
+            key_dynamics
+            and i + 1 < len(text)
+            and _alternating_hands(ch, text[i + 1])
+            and ("a" <= ch <= "z")
+            and ("a" <= text[i + 1] <= "z")
+            and chance(0.28)
+            and not chance(typo_rate)
+        ):
+            nxt_ch = text[i + 1]
+            with _hold_key(ch):
+                time.sleep(lognormal(0.045 * _persona.tempo(), 0.25, minimum=0.018))
+                with _hold_key(nxt_ch):
+                    time.sleep(lognormal(0.035 * _persona.tempo(), 0.25, minimum=0.015))
+            time.sleep(_char_pause(text, i + 1, base_delay, momentum))
+            i += 2
+            next_break -= 2
+            continue
+
+        _emit_char(ch, key_dynamics=key_dynamics)
         time.sleep(_char_pause(text, i, base_delay, momentum))
-        momentum = max(-0.3, min(0.3, momentum * 0.92 + rng.gauss(0, 0.06)))
+        momentum = max(-0.3, min(0.3, momentum * 0.92 + jitter(0.0, 0.06)))
         next_break -= 1
         if next_break <= 0:
-            time.sleep(spread(0.3, 1.2))  # glance at the source, read ahead
+            time.sleep(spread(0.3, 1.2))
             momentum *= 0.5
-            next_break = rng.randint(8, 20)
+            next_break = randint(8, 20)
         i += 1
 
 
 def human_press_hold(key, seconds=None, *, taps_after=None):
-    """Hold a key down (e.g. backspace to clear a chunk of text), then
-    finish with a few deliberate single taps — the way people actually
-    delete a sentence instead of tapping backspace 40 times."""
+    """Hold a key down safely, then finish with a few deliberate single taps."""
     if seconds is None:
         seconds = spread(0.4, 1.6)
-    _key_down(key)
-    time.sleep(seconds)
-    _key_up(key)
+    with _hold_key(key):
+        time.sleep(seconds)
     time.sleep(jitter(0.15, 0.06, minimum=0.06))
     if taps_after is None:
-        taps_after = rng.randint(1, 4)
+        taps_after = randint(1, 4)
     for _ in range(taps_after):
         if chance(0.7):
             _press(key)
             time.sleep(jitter(0.12, 0.05, minimum=0.05))
 
 
-def _typo_and_fix(text, i, base_delay):
-    """Emit a realistic mistake at position *i*, notice it (sometimes
-    late), rewind with backspaces, and retype correctly. Returns the
-    index typing should continue from."""
+def _typo_and_fix(text, i, base_delay, *, key_dynamics=False):
     ch = text[i]
     transpose_ok = i + 1 < len(text) and text[i + 1].isalpha()
     modes = ["neighbor", "neighbor", "transposition", "doubling"]
@@ -96,31 +135,30 @@ def _typo_and_fix(text, i, base_delay):
         modes = ["transposition", "doubling", "doubling"]
     if not transpose_ok:
         modes = [m for m in modes if m != "transposition"] or ["doubling"]
-    mode = rng.choice(modes)
+    mode = choice(modes)
 
     if mode == "neighbor":
-        wrong = rng.choice(_NEIGHBORS[ch.lower()])
+        wrong = choice(_NEIGHBORS[ch.lower()])
         wrong = wrong.upper() if ch.isupper() else wrong
         wrong_seq, consumed, nxt = [wrong], [ch], i + 1
     elif mode == "transposition":
         wrong_seq, consumed, nxt = [text[i + 1], ch], [ch, text[i + 1]], i + 2
-    else:  # doubling — the same key fires twice
+    else:
         wrong_seq, consumed, nxt = [ch, ch], [ch], i + 1
 
     for c in wrong_seq:
-        _write(c)
+        _emit_char(c, key_dynamics=key_dynamics)
         time.sleep(lognormal(base_delay, 0.35, minimum=0.02))
 
-    # late notice: the mistake isn't seen until 1-2 more chars are in
     extra = ""
     if chance(0.35):
-        k = min(rng.randint(1, 2), len(text) - nxt)
+        k = min(randint(1, 2), len(text) - nxt)
         extra = text[nxt:nxt + k]
         for c in extra:
-            _write(c)
+            _emit_char(c, key_dynamics=key_dynamics)
             time.sleep(lognormal(base_delay, 0.35, minimum=0.02))
 
-    time.sleep(lognormal(0.3, 0.4, minimum=0.1))  # "wait, that's not right"
+    time.sleep(lognormal(0.3, 0.4, minimum=0.1))
 
     for _ in range(len(wrong_seq) + len(extra)):
         _press("backspace")
@@ -128,10 +166,8 @@ def _typo_and_fix(text, i, base_delay):
     time.sleep(jitter(0.1, 0.04, minimum=0.04))
 
     for c in "".join(consumed) + extra:
-        _write(c)
+        _emit_char(c, key_dynamics=key_dynamics)
         time.sleep(lognormal(base_delay, 0.35, minimum=0.02))
-    # the retype above already re-emitted the "extra" chars, so resuming
-    # position must skip past them too
     return nxt + len(extra)
 
 
@@ -145,13 +181,13 @@ def _char_pause(text, i, base_delay, momentum=0.0):
     elif pair in _SLOW_DIGRAPHS:
         d *= 1.5
     if prev == " ":
-        d *= 1.2          # the first letter of a word is the slowest
+        d *= 1.2
     elif prev.isalpha():
-        d *= 0.9          # mid-word: rolling burst
+        d *= 0.9
     if ch in ".,!?;:":
-        d += spread(0.15, 0.5)   # thinking after punctuation
+        d += spread(0.15, 0.5)
     elif ch == " ":
         d += spread(0.0, 0.12)
     if ch.isupper() or ch.isdigit():
-        d *= spread(1.1, 1.4)    # less-rehearsed keys are slower
-    return d * (1.0 - momentum)  # grooves: fast streaks roll, slumps drag
+        d *= spread(1.1, 1.4)
+    return d * (1.0 - momentum)
