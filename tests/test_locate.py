@@ -144,6 +144,56 @@ def test_omni():
         omni.close()
 
 
+def test_omni_shm():
+    """Shared-memory transport must work and agree with the base64 path.
+
+    Boxes are compared by IoU rather than equality: the base64 path sends
+    JPEG (lossy) while shm sends raw RGB, so the detector may shift a box
+    by a pixel or two around the confidence threshold.
+    """
+    from humanops.omni_bridge import OmniParser
+
+    def iou(a, b):
+        ax2, ay2 = a[0] + a[2], a[1] + a[3]
+        bx2, by2 = b[0] + b[2], b[1] + b[3]
+        ix = max(0, min(ax2, bx2) - max(a[0], b[0]))
+        iy = max(0, min(ay2, by2) - max(a[1], b[1]))
+        inter = ix * iy
+        union = a[2] * a[3] + b[2] * b[3] - inter
+        return inter / union if union else 0.0
+
+    omni = OmniParser(use_shm=False)
+    if not omni.available():
+        print("SKIP omni shm: isolated venv/model not present")
+        return
+    try:
+        img = vision.screenshot((0, 0, 1280, 800))
+        base = omni.detect(img)
+        resp, scale = omni._detect_via_shm(img, omni.conf, omni.iou)
+        shm_boxes = [
+            (int(round(t["x"] / scale)), int(round(t["y"] / scale)),
+             int(round(t["w"] / scale)), int(round(t["h"] / scale)))
+            for t in resp["targets"]
+        ]
+        base_boxes = [(t.x, t.y, t.w, t.h) for t in base]
+        if not base_boxes and not shm_boxes:
+            print("OK omni shm: transport works (no elements in probe region)")
+            return
+        matched = sum(
+            1 for b in base_boxes
+            if any(iou(b, s) >= 0.5 for s in shm_boxes)
+        )
+        ratio = matched / max(1, len(base_boxes))
+        assert ratio >= 0.9, (
+            f"shm/base64 mismatch: base={len(base_boxes)} shm={len(shm_boxes)} "
+            f"matched={matched} ({ratio:.0%})"
+        )
+        print(f"OK omni shm: {len(shm_boxes)} boxes vs base64 "
+              f"{len(base_boxes)} ({ratio:.0%} matched)")
+    finally:
+        omni.close()
+
+
 def test_omni_caption():
     """Opt-in (HUMANOPS_TEST_CAPTION=1): loads the 1GB Florence-2 model."""
     import os
@@ -179,6 +229,7 @@ def main():
     test_cached_ocr()
     test_uia()
     test_omni()
+    test_omni_shm()
     test_omni_caption()
     print("all locate tests passed")
 

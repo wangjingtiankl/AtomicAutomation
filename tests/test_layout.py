@@ -4,9 +4,7 @@
 Generic invariants only — nothing here knows which app the screenshots
 came from.
 """
-import sys, io
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-
+import io
 import os
 import sys
 from pathlib import Path
@@ -60,6 +58,8 @@ def test_feed():
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
     test_modal()
     test_feed()
     print("\nall layout smoke tests passed")

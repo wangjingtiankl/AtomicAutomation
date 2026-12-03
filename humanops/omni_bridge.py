@@ -26,7 +26,7 @@ def _resolve_paths(allowed_roots=None):
         "HUMANOPS_OMNI_PYTHON", _PKG_ROOT / "omni_env" / "Scripts" / "python.exe"
     )).resolve()
     worker = Path(os.environ.get(
-        "HUMANOPS_OMNI_WORKER", _PKG_ROOT / "omni_env" / "worker.py"
+        "HUMANOPS_OMNI_WORKER", Path(__file__).with_name("omni_worker.py")
     )).resolve()
     if allowed_roots is not None:
         roots = [Path(r).resolve() for r in allowed_roots]
@@ -67,6 +67,14 @@ def _terminate_proc(proc_ref):
     except Exception:
         try:
             proc.kill()
+        except Exception:
+            pass
+    finally:
+        # close the pipe ourselves: a TextIOWrapper finalizer flushing after
+        # the worker already exited raises OSError(22) as an unraisable.
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
         except Exception:
             pass
 
