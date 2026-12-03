@@ -1,14 +1,8 @@
-"""Persona consistency gate: the knobs must actually move the atoms,
-in the right direction, and the correctness contract must survive
-extreme personas.
-
-Run: python tests/test_persona.py
-"""
+"""Persona consistency gate: knobs move atoms in the right direction."""
 
 import random
 import string
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -28,8 +22,6 @@ class _Shim:
 
 
 def _run_typing(text, seed, typo_rate):
-    """Run human_type with stubbed output; return (total_sleep, backspaces).
-    The caller is responsible for installing the persona first."""
     _random.rng.seed(seed)
     typing = humanops.typing
     buf = []
@@ -56,31 +48,26 @@ def _run_typing(text, seed, typo_rate):
 
 
 def test_tempo_changes_pace():
-    rng = random.Random(7)
     text = "the quick brown fox jumps over the lazy dog " * 2
-    slow = sum(_run_typing(text, s, 0.0).total
-               for s in range(20)
-               for _ in [_persona.set_persona(_persona.Persona(tempo=1.8))])
-    fast = sum(_run_typing(text, s, 0.0).total
-               for s in range(20)
-               for _ in [_persona.set_persona(_persona.Persona(tempo=0.6))])
+    _persona.set_persona(_persona.Persona(tempo=1.8))
+    slow = sum(_run_typing(text, s, 0.0).total for s in range(20))
+    _persona.set_persona(_persona.Persona(tempo=0.6))
+    fast = sum(_run_typing(text, s, 0.0).total for s in range(20))
+    _persona.reset_persona()
     ratio = slow / fast
     assert ratio > 1.3, f"tempo barely changes pace (ratio={ratio:.2f})"
-    print(f"OK tempo: slow/fast sleep ratio = {ratio:.2f}")
 
 
 def test_typo_prone_changes_error_rate():
     rng = random.Random(11)
     alphabet = string.ascii_letters
     texts = ["".join(rng.choice(alphabet) for _ in range(60)) for _ in range(30)]
-    low = sum(_run_typing(t, s, 0.05).backspaces
-              for s, t in enumerate(texts)
-              for _ in [_persona.set_persona(_persona.Persona(typo_prone=0.2))])
-    high = sum(_run_typing(t, s, 0.05).backspaces
-               for s, t in enumerate(texts)
-               for _ in [_persona.set_persona(_persona.Persona(typo_prone=4.0))])
+    _persona.set_persona(_persona.Persona(typo_prone=0.2))
+    low = sum(_run_typing(t, s, 0.05).backspaces for s, t in enumerate(texts))
+    _persona.set_persona(_persona.Persona(typo_prone=4.0))
+    high = sum(_run_typing(t, s, 0.05).backspaces for s, t in enumerate(texts))
+    _persona.reset_persona()
     assert high > low * 3, f"error rates too close (low={low}, high={high})"
-    print(f"OK typo_prone: backspaces low={low}, high={high}")
 
 
 def test_personas_are_clamped():
@@ -90,15 +77,10 @@ def test_personas_are_clamped():
     assert humanops._persona.tempo() == 2.5
     humanops.reset_persona()
     assert humanops._persona.tempo() == 1.0
-    print("OK clamping and reset")
 
 
-def main():
+if __name__ == "__main__":
     test_tempo_changes_pace()
     test_typo_prone_changes_error_rate()
     test_personas_are_clamped()
     print("all persona tests passed")
-
-
-if __name__ == "__main__":
-    main()

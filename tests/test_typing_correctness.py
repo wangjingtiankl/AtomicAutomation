@@ -1,15 +1,9 @@
-"""Correctness gate for the typo machinery: no matter how the typing
-module stumbles — substitutions, transpositions, doublings, late
-notices, multi-backspace rewinds — the delivered text must be byte-for
--byte equal to the input.
-
-Run: python tests/test_typing_correctness.py
-"""
+"""Correctness gate for the typo machinery: delivered text must be byte-for-byte
+equal to input across all typo modes and seeds."""
 
 import random
 import string
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,8 +13,6 @@ from humanops import _random
 
 
 class _Shim:
-    """Stands in for the time module; records sleeps instead of taking them."""
-
     def __init__(self):
         self.total = 0.0
 
@@ -36,7 +28,7 @@ def _run_one(text, seed, typo_rate):
     buf = []
 
     def fake_write(s):
-        buf.extend(s)          # _write gets one char at a time
+        buf.extend(s)
 
     def fake_press(key):
         assert key == "backspace"
@@ -57,7 +49,7 @@ def _run_one(text, seed, typo_rate):
     return shim.total
 
 
-def main():
+def test_typing_exact_delivery():
     rng = random.Random(42)
     alphabet = string.ascii_letters + string.digits + " .,!?;:"
     trials = 0
@@ -67,8 +59,9 @@ def main():
             text = "".join(rng.choice(alphabet) for _ in range(n))
             _run_one(text, seed, typo_rate)
             trials += 1
-    print(f"OK — {trials} trials, delivered text exact in all cases")
+    assert trials == 180
 
 
 if __name__ == "__main__":
-    main()
+    test_typing_exact_delivery()
+    print("OK — 180 trials, delivered text exact in all cases")

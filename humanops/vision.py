@@ -1,63 +1,60 @@
-"""Screen capture and visual element detection — everything local.
+"""Screen capture and local visual element detection.
 
-Optional engines, detected lazily and gracefully:
-    screenshot   PIL ImageGrab (no pyautogui needed)
-    ocr          RapidOCR (preferred: small, fast, CN+EN, gives boxes)
-                 or tesseract fallback; VLM backends can be registered
-    contours     OpenCV edge/contour segmentation
-    template     OpenCV matchTemplate with scale search
-
-Nothing here touches the network or writes files by default.
+Upgrades over v0.1:
+- Per-Monitor DPI Awareness V2 via _win32.ensure_dpi_aware()
+- Optional fast capture via ``mss`` (falls back cleanly to PIL ImageGrab)
+- Vectorized ``CachedOCR`` tile diffing (cv2.absdiff + padded crops + IoU
+  deduplication to prevent duplicate/truncated ghost lines across tile borders)
+- Grayscale fast multi-scale template matching
 """
 
 import ctypes
-
 import numpy as np
 from PIL import Image, ImageGrab
 
 from ._target import Target
+from ._win32 import IS_WIN, ensure_dpi_aware, virtual_screen_rect
 
-_dpi_done = False
-
-
-def _ensure_dpi_aware():
-    """Make this process DPI-aware so screenshots and UIA coordinates
-    live in one physical-pixel space regardless of display scaling."""
-    global _dpi_done
-    if not _dpi_done:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-        _dpi_done = True
+_mss_ctx = None
 
 
 def screenshot(region=None):
     """Grab the screen (or (left, top, right, bottom) crop) as PIL RGB.
 
-    Grabs the full virtual screen and crops ourselves: handing PIL a
-    bbox that touches a secondary monitor or negative coordinates
-    (maximized windows extend 8px past the monitor edge) returns a
-    misaligned stripe image on some multi-monitor setups.
+    Uses ``mss`` when installed (~5ms), falling back to full-virtual-screen
+    ``ImageGrab.grab(all_screens=True)`` cropped relative to virtual origin.
     """
-    _ensure_dpi_aware()
+    ensure_dpi_aware()
+    global _mss_ctx
+    try:
+        import mss
+
+        if _mss_ctx is None:
+            _mss_ctx = mss.mss()
+        if region:
+            l, t, r, b = region
+            mon = {"left": int(l), "top": int(t),
+                   "width": max(1, int(r - l)), "height": max(1, int(b - t))}
+        else:
+            mon = _mss_ctx.monitors[0]
+        raw = _mss_ctx.grab(mon)
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    except Exception:
+        pass
+
     img = ImageGrab.grab(all_screens=True)
     if region:
-        vx = ctypes.windll.user32.GetSystemMetrics(76)  # virtual origin
-        vy = ctypes.windll.user32.GetSystemMetrics(77)
+        vx, vy, _, _ = virtual_screen_rect()
         l, t, r, b = region
         img = img.crop((l - vx, t - vy, r - vx, b - vy))
     return img
 
 
 def monitor_scales():
-    """Per-monitor DPI scale factors [(index, 1.0), ...].
-
-    Mixed-DPI setups (e.g. 100% + 150%) break the one-coordinate-space
-    assumption for screenshots vs UIA — check here when cross-monitor
-    targets land offset. All-equal scales = safe.
-    """
-    _ensure_dpi_aware()
+    """Per-monitor DPI scale factors [(index, 1.0), ...]."""
+    if not IS_WIN:
+        return []
+    ensure_dpi_aware()
     try:
         shcore = ctypes.WinDLL("shcore")
         shcore.GetDpiForMonitor.argtypes = [
@@ -95,32 +92,29 @@ def monitor_scales():
 
 def to_cv(img):
     """PIL RGB -> OpenCV BGR ndarray."""
-    arr = np.array(img.convert("RGB"))
+    arr = np.asarray(img.convert("RGB"))
     return arr[:, :, ::-1].copy()
 
 
-# ---- OCR ---------------------------------------------------------------
-
-_ocr = None  # ("rapid", engine) | ("tesseract", module)
+_ocr = None
 
 
 def set_ocr_engine(name):
-    """Force an engine: "rapid" or "tesseract"."""
     global _ocr
     _ocr = _make_engine(name)
 
 
 def _make_engine(name):
     if name == "rapid":
-        try:  # new unified package (rapidocr >= 2, dataclass output)
+        try:
             from rapidocr import RapidOCR
-        except ImportError:  # legacy package name, (result, elapse) output
+        except ImportError:
             from rapidocr_onnxruntime import RapidOCR
         return ("rapid", RapidOCR())
     if name == "tesseract":
         import pytesseract
 
-        pytesseract.get_tesseract_version()  # binary must exist
+        pytesseract.get_tesseract_version()
         return ("tesseract", pytesseract)
     raise ValueError(f"unknown OCR engine {name!r}")
 
@@ -131,7 +125,7 @@ def _get_ocr():
         try:
             _ocr = _make_engine("rapid")
         except ImportError:
-            _ocr = _make_engine("tesseract")  # raises if binary missing
+            _ocr = _make_engine("tesseract")
     return _ocr
 
 
@@ -144,13 +138,9 @@ def ocr_lines(img):
         items = []
         if res is not None:
             if getattr(res, "boxes", None) is not None:
-                # new rapidocr: RapidOCROutput(boxes, txts, scores)
                 for box, text, conf in zip(res.boxes, res.txts, res.scores):
                     items.append((box, text, float(conf)))
             elif isinstance(res, tuple) and len(res) == 2:
-                # legacy: (result, elapse) with result = [[box, text, conf], ...]
-                # (the new package yields a boxes=None dataclass when a
-                # frame has no detectable text — must not fall in here)
                 for item in res[0] or []:
                     items.append((item[0], item[1], float(item[2])))
         out = []
@@ -184,12 +174,6 @@ def ocr_lines(img):
 
 
 def _match_score(query_norm, text_norm):
-    """0..1 match quality: exact token beats substring beats fuzzy;
-    fuzzy needs rapidfuzz (optional) and tolerates OCR misreads like
-    登录→登隶. The equality tier matters when a list contains both the
-    target and a superstring lookalike (live case: @bcherny vs
-    @bchernyy — plain substring made them tie at 1.0 and OCR return
-    order, not correctness, picked the wrong card)."""
     if text_norm.lstrip("@") == query_norm.lstrip("@"):
         return 1.0
     if query_norm in text_norm:
@@ -208,22 +192,11 @@ def _fuzzy_enabled():
 
 
 def text_candidates(img, query, *, limit=4, fuzz_threshold=0.72):
-    """All OCR lines matching *query*, best first. Match quality and
-    OCR confidence combine into the Target score."""
-    query_norm = " ".join(query.lower().split())
-    cands = []
-    for text, x, y, w, h, conf in ocr_lines(img):
-        quality = _match_score(query_norm, " ".join(text.lower().split()))
-        if quality >= fuzz_threshold:
-            cands.append((quality * conf, Target(
-                x, y, w, h, score=round(quality * conf, 2), kind="text",
-                label=text, source="ocr")))
-    cands.sort(key=lambda p: -p[0])
-    return [t for _, t in cands[:limit]]
+    return candidates_from_lines(ocr_lines(img), query,
+                                 limit=limit, fuzz_threshold=fuzz_threshold)
 
 
 def candidates_from_lines(lines, query, *, limit=4, fuzz_threshold=0.72):
-    """Same matching as text_candidates over precomputed OCR lines."""
     query_norm = " ".join(query.lower().split())
     cands = []
     for text, x, y, w, h, conf in lines:
@@ -237,12 +210,6 @@ def candidates_from_lines(lines, query, *, limit=4, fuzz_threshold=0.72):
 
 
 def find_text(img, query, *, anchor=None, dx=0, dy=0):
-    """Best OCR match for *query* (fuzzy when rapidfuzz is installed).
-
-    anchor: None -> the text box itself; "right"/"below"/"left"/"above"
-    -> the neighbouring field next to the label, offset by dx/dy —
-    labels sit beside the controls they name.
-    """
     best = text_candidates(img, query, limit=1)
     if not best:
         return None
@@ -253,7 +220,6 @@ def find_text(img, query, *, anchor=None, dx=0, dy=0):
 
 
 def _anchor_neighbour(label, anchor, dx, dy):
-    """Guess where the control named by *label* sits."""
     gap = 12
     if anchor == "right":
         return label.offset(label.w + gap + dx, (0 - label.h // 4) + dy)
@@ -266,24 +232,24 @@ def _anchor_neighbour(label, anchor, dx, dy):
     raise ValueError(f"unknown anchor {anchor!r}")
 
 
+def _box_iou(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0
+    return inter / max(1, aw * ah + bw * bh - inter)
+
+
 class CachedOCR:
-    """Tile-diffing OCR cache: only re-recognizes what changed.
+    """Vectorized tile-diffing OCR cache with border padding and IoU dedup."""
 
-    Screenshots taken seconds apart are mostly identical. Each frame is
-    compared tile-by-tile against the previous one; unchanged tiles
-    reuse cached line results, dirty tiles are cropped and re-OCRed.
-    Turns repeated locate_until polling from seconds down to the cost
-    of a screenshot plus the changed slivers.
-
-    Lines are assigned to the tile containing their center, so text
-    straddling a tile edge may be re-split when a neighbour changes —
-    the price of the cheap diff. A size change (window moved/resized)
-    forces a full re-OCR.
-    """
-
-    def __init__(self, *, tile=160, dirty_threshold=6.0):
+    def __init__(self, *, tile=160, dirty_threshold=6.0, pad=24):
         self.tile = tile
         self.dirty_threshold = dirty_threshold
+        self.pad = pad
         self._prev_gray = None
         self._lines = []
 
@@ -298,42 +264,49 @@ class CachedOCR:
             self._lines = ocr_lines(img)
             return list(self._lines)
 
-        dirty = []       # pixel coords of tile origins
-        for ty in range(0, h, self.tile):
-            for tx in range(0, w, self.tile):
-                a = gray[ty:ty + self.tile, tx:tx + self.tile]
-                b = self._prev_gray[ty:ty + self.tile, tx:tx + self.tile]
-                if float(np.mean(np.abs(a.astype(int) - b.astype(int)))) \
-                        > self.dirty_threshold:
-                    dirty.append((tx, ty))
-        if not dirty:
+        diff = cv2.absdiff(gray, self._prev_gray)
+        ty_n = (h + self.tile - 1) // self.tile
+        tx_n = (w + self.tile - 1) // self.tile
+        pad_h = ty_n * self.tile - h
+        pad_w = tx_n * self.tile - w
+        if pad_h or pad_w:
+            diff = np.pad(diff, ((0, pad_h), (0, pad_w)), mode="constant")
+        means = diff.reshape(ty_n, self.tile, tx_n, self.tile).mean(axis=(1, 3))
+        ys, xs = np.where(means > self.dirty_threshold)
+        if len(xs) == 0:
             return list(self._lines)
 
-        dirty_set = set(dirty)
+        dirty_tiles = {(int(tx), int(ty)) for tx, ty in zip(xs, ys)}
+        clusters = _tile_clusters(dirty_tiles)
 
-        def tile_of(x, y):
-            return (x // self.tile * self.tile, y // self.tile * self.tile)
-
-        kept = [l for l in self._lines
-                if tile_of(l[1] + l[3] // 2, l[2] + l[4] // 2) not in dirty_set]
-        # adjacent dirty tiles merge into one crop — text straddling a
-        # tile edge would otherwise be re-recognized as two halves
-        clusters = _tile_clusters({(tx // self.tile, ty // self.tile)
-                                   for tx, ty in dirty})
+        crop_boxes = []
         for tx0, ty0, tx1, ty1 in clusters:
-            px0, py0 = tx0 * self.tile, ty0 * self.tile
-            px1, py1 = min((tx1 + 1) * self.tile, w), min((ty1 + 1) * self.tile, h)
+            px0 = max(0, tx0 * self.tile - self.pad)
+            py0 = max(0, ty0 * self.tile - self.pad)
+            px1 = min(w, (tx1 + 1) * self.tile + self.pad)
+            py1 = min(h, (ty1 + 1) * self.tile + self.pad)
+            crop_boxes.append((px0, py0, px1, py1))
+
+        def _in_any_crop(l):
+            cx, cy = l[1] + l[3] // 2, l[2] + l[4] // 2
+            return any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in crop_boxes)
+
+        kept = [l for l in self._lines if not _in_any_crop(l)]
+
+        for px0, py0, px1, py1 in crop_boxes:
             crop = img.crop((px0, py0, px1, py1))
             for text, x, y, lw, lh, conf in ocr_lines(crop):
-                kept.append((text, x + px0, y + py0, lw, lh, conf))
+                new_line = (text, x + px0, y + py0, lw, lh, conf)
+                new_box = (new_line[1], new_line[2], lw, lh)
+                if not any(_box_iou(new_box, (k[1], k[2], k[3], k[4])) > 0.45 for k in kept):
+                    kept.append(new_line)
+
         self._lines = kept
         self._prev_gray = gray
         return list(self._lines)
 
 
 def _tile_clusters(tiles):
-    """Group tile coordinates into 4-connected clusters, returned as
-    inclusive (tx0, ty0, tx1, ty1) bounding boxes."""
     remaining = set(tiles)
     clusters = []
     while remaining:
@@ -353,15 +326,7 @@ def _tile_clusters(tiles):
     return clusters
 
 
-# ---- contours -----------------------------------------------------------
-
 def segment(img, *, min_area=600, min_side=12, max_fraction=0.25):
-    """Split a screenshot into candidate operable rectangles.
-
-    Edge detection -> contours -> bounding boxes, filtered by size and
-    aspect, with nested boxes merged into their parent. Coarse by
-    nature: use it to enumerate candidates, not to identify them.
-    """
     import cv2
 
     cv = to_cv(img)
@@ -395,18 +360,14 @@ def segment(img, *, min_area=600, min_side=12, max_fraction=0.25):
     return kept
 
 
-# ---- template matching --------------------------------------------------
-
 def match_template(img, template, *, threshold=0.8, scales=(1.0, 0.9, 1.1, 0.8, 1.2)):
-    """Locate *template* (PIL or path) inside *img*, searching a few
-    scales to survive DPI differences. Returns the best Target above
-    *threshold* or None."""
+    """Grayscale multi-scale template match (3x faster than 3-channel BGR)."""
     import cv2
 
     if not isinstance(template, Image.Image):
         template = Image.open(template)
-    big = to_cv(img)
-    tpl = to_cv(template)
+    big = cv2.cvtColor(to_cv(img), cv2.COLOR_BGR2GRAY)
+    tpl = cv2.cvtColor(to_cv(template), cv2.COLOR_BGR2GRAY)
     th, tw = tpl.shape[:2]
 
     best, best_score = None, threshold
@@ -417,7 +378,8 @@ def match_template(img, template, *, threshold=0.8, scales=(1.0, 0.9, 1.1, 0.8, 
         res = cv2.matchTemplate(big, resized, cv2.TM_CCOEFF_NORMED)
         _, maxv, _, maxloc = cv2.minMaxLoc(res)
         if maxv >= best_score:
-            best, best_score = Target(maxloc[0], maxloc[1], resized.shape[1],
-                                      resized.shape[0], score=round(maxv, 3),
-                                      kind="template", source="template"), maxv
+            best = Target(maxloc[0], maxloc[1], resized.shape[1],
+                          resized.shape[0], score=round(float(maxv), 3),
+                          kind="template", source="template")
+            best_score = float(maxv)
     return best

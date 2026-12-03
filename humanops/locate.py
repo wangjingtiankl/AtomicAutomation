@@ -1,51 +1,91 @@
-"""Locator layer: where to act.
+"""Locator layer: where to act, with single-frame reuse, closed-loop action
+verification, and Agent-ready ScreenMap serialization."""
 
-A chain of finders, most-reliable first, all returning the same
-Target:
-
-    1. UIA accessibility tree (semantic, exact, passive)
-    2. OCR text labels (local RapidOCR via a tile-diffing cache;
-       anchor= finds the field beside the label — "用户名:" is not
-       clickable, the field to its right is)
-    3. template matching (known appearance)
-    4. contour segmentation (coarse candidate enumeration)
-
-OCR hits are fuzzy (rapidfuzz, tolerates 登录→登隶 misreads); UIA hits
-are self-verified with a tiny crop OCR before being returned, so a
-stale tree can't send the cursor to a ghost. Misses fall through to
-the action layer's human_find sweep. Screen capture is region-scoped,
-processing is all-local, nothing is persisted unless debug_png is
-called explicitly.
-"""
-
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, field
+import logging
 import sys
 import time
-from collections import Counter
+import numpy as np
 
-from . import _target, uia_bridge, vision
+from . import layout as _layout, uia_bridge, vision
 from ._target import Target
+from ._win32 import virtual_screen_rect
 from .wait import human_wait_for
 
-__all__ = ["Target", "Locator", "locate", "locate_until", "debug_png"]
+__all__ = [
+    "Target", "Frame", "ActionResult", "ScreenMap",
+    "Locator", "locate", "locate_until", "act_and_verify", "debug_png",
+]
 
+_log = logging.getLogger("humanops.locate")
 _BROWSER_HINTS = ("chrome", "edge", "firefox", "browser", "浏览器", "chromium")
 
 
+@dataclass
+class Frame:
+    """Single captured frame reused across OCR, verify, template & OmniParser."""
+    img: object
+    region: tuple | None
+    timestamp: float = field(default_factory=time.monotonic)
+
+    @property
+    def origin(self):
+        return (self.region[0], self.region[1]) if self.region else (0, 0)
+
+
+@dataclass
+class ActionResult:
+    """Structured outcome of a closed-loop act_and_verify() call."""
+    ok: bool
+    changed: bool
+    pixel_diff: float
+    attempts: int
+    target: Target | None = None
+    detail: str = ""
+
+
+@dataclass
+class ScreenMap:
+    """Agent/MCP-ready Set-of-Mark representation fusing targets and layout."""
+    size: tuple[int, int]
+    elements: list[Target]
+    layout: dict | None = None
+
+    def to_dict(self):
+        return {
+            "size": list(self.size),
+            "elements": [
+                {"id": i, **t.to_dict()} for i, t in enumerate(self.elements)
+            ],
+            "layout": self.layout,
+        }
+
+    def to_compact_prompt(self, max_elements=60):
+        lines = [f"Screen {self.size[0]}x{self.size[1]} ({len(self.elements)} elements):"]
+        for i, t in enumerate(self.elements[:max_elements]):
+            cx, cy = t.center
+            lbl = t.label.replace("\n", " ")[:48]
+            lines.append(f"[{i}] {t.kind} ({cx},{cy}) {t.w}x{t.h} [{t.source}] {lbl!r}")
+        return "\n".join(lines)
+
+
 class Locator:
-    def __init__(self, *, window_title=None, region=None, cache_ttl=2.0):
+    def __init__(self, *, window_title=None, region=None, cache_ttl=2.0,
+                 max_cache=256):
         self.window_title = window_title
-        self.region = region              # (l, t, r, b) or None = whole screen
+        self.region = region
         self.cache_ttl = cache_ttl
-        self._cache = {}                  # query -> (Target, timestamp)
+        self._max_cache = max_cache
+        self._cache: OrderedDict = OrderedDict()
         self._ocr_cache = vision.CachedOCR()
-        self._uia_budget = 3.0            # seconds, adapts per window
+        self._uia_budget = 3.0
         self._hint_shown = False
-        self._omni = None                 # OmniParser, spawned on first use
-        self.stats = {"calls": 0, "hits": Counter(), "miss": 0, "seconds": 0.0}
+        self._omni = None
+        self._stats = {"calls": 0, "hits": Counter(), "miss": 0, "seconds": 0.0}
 
     @property
     def omni(self):
-        """OmniParser detector, spawned lazily; None when unavailable."""
         if self._omni is None:
             from .omni_bridge import OmniParser
 
@@ -54,123 +94,128 @@ class Locator:
                 self._omni = omni
         return self._omni
 
+    @property
     def stats(self):
-        """Usage counters: hit rate per finder — run real flows for a
-        few days and let the data pick engine priorities."""
-        s = dict(self.stats)
-        s["hits"] = dict(self.stats["hits"])
+        """Read-only telemetry snapshot (fixes v0.1 attribute/method shadowing)."""
+        s = dict(self._stats)
+        s["hits"] = dict(self._stats["hits"])
         return s
 
-    # -- main entry -------------------------------------------------------
+    def _cache_put(self, key, target):
+        self._cache[key] = (target, time.monotonic())
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._max_cache:
+            self._cache.popitem(last=False)
+
+    def _capture_frame(self):
+        region = self._capture_region()
+        if region is None and self.window_title:
+            return None
+        return Frame(img=vision.screenshot(region), region=region)
 
     def locate(self, query, *, anchor=None, dx=0, dy=0,
                use_uia=True, use_ocr=True, use_template=None, use_omni=False,
                use_omni_caption=False):
-        """Find *query* by label. Returns a Target or None.
-
-        use_template: path to a template image — checked after OCR.
-        use_omni: run the OmniParser detector as a *confirmer* — when a
-        UIA/OCR hit sits inside an OmniParser interactive-element box,
-        its confidence is upgraded. OmniParser cannot read the query,
-        so it never originates a locate() hit on its own.
-        use_omni_caption: the exception that proves that rule — icon
-        hits get Florence-2 captions, fuzzy-matched against *query*, so
-        pure-icon controls ("保存" toolbar button) become findable.
-        Heavy (seconds, 1GB model on first use) — off by default.
-        anchor/dx/dy only affect the OCR branch (see vision.find_text).
-        """
         key = (query, anchor, dx, dy)
         t0 = time.monotonic()
-        self.stats["calls"] += 1
+        self._stats["calls"] += 1
         try:
             hit = self._cache.get(key)
             if hit and time.monotonic() - hit[1] < self.cache_ttl:
-                self.stats["hits"][hit[0].source] += 1
+                self._stats["hits"][hit[0].source] += 1
                 return hit[0]
 
+            frame = None
             target = None
             if use_uia and uia_bridge.available():
                 target = self._uia_find(query)
             if target is None and use_ocr:
-                target = self._ocr_find(query, anchor=anchor, dx=dx, dy=dy)
+                frame = self._capture_frame()
+                if frame is not None:
+                    target = self._ocr_find(query, frame, anchor=anchor, dx=dx, dy=dy)
             if target is None and use_omni_caption:
-                target = self._omni_caption_find(query)
+                if frame is None:
+                    frame = self._capture_frame()
+                if frame is not None:
+                    target = self._omni_caption_find(query, frame)
             if target is not None and use_omni:
-                target = self._omni_confirm(target)
+                if frame is None:
+                    frame = self._capture_frame()
+                if frame is not None:
+                    target = self._omni_confirm(target, frame)
             if target is None and use_template:
-                img = self._screen_capture()
-                if img is not None:
-                    target = vision.match_template(img, use_template)
+                if frame is None:
+                    frame = self._capture_frame()
+                if frame is not None:
+                    target = vision.match_template(frame.img, use_template)
                     if target:
-                        target = self._to_screen(target)
+                        ox, oy = frame.origin
+                        target = target.offset(ox, oy)
             if target:
-                self._cache[key] = (target, time.monotonic())
-                self.stats["hits"][target.source] += 1
+                self._cache_put(key, target)
+                self._stats["hits"][target.source] += 1
             else:
-                self.stats["miss"] += 1
+                self._stats["miss"] += 1
             return target
         finally:
-            self.stats["seconds"] += time.monotonic() - t0
+            self._stats["seconds"] += time.monotonic() - t0
 
     def locate_all(self, *, include_contours=None, include_omni=True,
-                   caption=False):
-        """Everything findable right now: UIA controls, OmniParser
-        interactive elements, OCR labels, and (optionally) uncovered
-        contour regions — a coarse page map.
-
-        caption=True additionally runs the (heavy, optional) Florence-2
-        captioner over OmniParser hits so icon buttons carry a text
-        label; captions are cached per element position. OmniParser
-        runs first; if it is unavailable the contour segmenter covers
-        its slot (and captioning is skipped along with it)."""
-        region = self._capture_region()
-        if region is None and self.window_title:
-            return []          # window gone/unresolvable — never widen
+                   caption=False, frame=None):
+        if frame is None:
+            frame = self._capture_frame()
+        if frame is None:
+            return []
+        ox, oy = frame.origin
         found = list(uia_bridge.dump(self.window_title)) if uia_bridge.available() else []
-        img = vision.screenshot(region)
-        ox, oy = (region[0], region[1]) if region else (0, 0)
 
         omni_covered = False
         if include_omni and self.omni:
             try:
-                omni_targets = self.omni.detect(img)
+                omni_targets = self.omni.detect(frame.img)
                 if caption:
-                    omni_targets = self.omni.caption(img, omni_targets)
+                    omni_targets = self.omni.caption(frame.img, omni_targets)
                 for t in omni_targets:
                     found.append(t.offset(ox, oy))
                 omni_covered = True
-            except Exception:
-                omni_covered = False  # worker hiccup — contours take over
+            except Exception as exc:
+                _log.warning("OmniParser failed, falling back to contours: %s", exc)
+                omni_covered = False
         if include_contours is None:
             include_contours = not omni_covered
 
-        for text, x, y, w, h, conf in self._ocr_cache.ocr(img):
+        for text, x, y, w, h, conf in self._ocr_cache.ocr(frame.img):
             t = Target(x + ox, y + oy, w, h, score=float(conf), kind="text",
                        label=text, source="ocr")
             if not any(k.contains(t, fraction=0.5) for k in found):
                 found.append(t)
         if include_contours:
-            for t in vision.segment(img):
+            for t in vision.segment(frame.img):
                 t = t.offset(ox, oy)
                 if not any(k.contains(t, fraction=0.5) for k in found):
                     found.append(t)
         return found
 
-    def _omni_caption_find(self, query):
-        """Last-resort branch for icon-only controls: detect, caption,
-        fuzzy-match the query against captions. Heavy (seconds) — off
-        by default, opt in with use_omni_caption=True."""
+    def screen_map(self, *, include_layout=True, include_omni=True, caption=False):
+        """Capture one frame and build a unified Agent/MCP ScreenMap."""
+        frame = self._capture_frame()
+        if frame is None:
+            return ScreenMap(size=(0, 0), elements=[], layout=None)
+        elements = self.locate_all(include_omni=include_omni, caption=caption, frame=frame)
+        doc = None
+        if include_layout:
+            lines = self._ocr_cache.ocr(frame.img)
+            doc = _layout.parse(frame.img, ocr_lines_override=lines).to_dict()
+        return ScreenMap(size=frame.img.size, elements=elements, layout=doc)
+
+    def _omni_caption_find(self, query, frame):
         if not self.omni:
             return None
-        img = self._screen_capture()
-        if img is None:
-            return None
-        region = self._capture_region()
-        targets = self.omni.detect(img)
+        targets = self.omni.detect(frame.img)
         if not targets:
             return None
-        targets = self.omni.caption(img, targets)
-        ox, oy = (region[0], region[1]) if region else (0, 0)
+        targets = self.omni.caption(frame.img, targets)
+        ox, oy = frame.origin
         best = None
         for t in targets:
             if not t.label:
@@ -180,35 +225,22 @@ class Locator:
             if cands and (best is None or cands[0].score > best.score):
                 best = cands[0].offset(t.x, t.y)
                 best.kind, best.source, best.label = "interactive", "omni", t.label
-        if best is None:
-            return None
-        return best.offset(ox, oy)
+        return best.offset(ox, oy) if best is not None else None
 
-    def _omni_confirm(self, target):
-        """Cross-check a text match against OmniParser's interactive-
-        element boxes: the hit center sitting inside one upgrades its
-        score. Failure or disagreement downgrades nothing — the text
-        evidence stands on its own."""
+    def _omni_confirm(self, target, frame):
         try:
-            region = self._capture_region()
-            if region is None and self.window_title:
-                return target
-            img = vision.screenshot(region)
-            ox, oy = (region[0], region[1]) if region else (0, 0)
+            ox, oy = frame.origin
             cx, cy = target.center
-            for t in self.omni.detect(img):
+            for t in self.omni.detect(frame.img):
                 b = t.offset(ox, oy)
                 if b.x <= cx <= b.x + b.w and b.y <= cy <= b.y + b.h:
                     target.score = round(min(1.0, target.score + 0.2), 3)
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("OmniParser confirm skipped: %s", exc)
         return target
 
     def locate_until(self, query, *, timeout=20, fidget_after=5.0, **kw):
-        """Wait with human patience until *query* is findable, then
-        return its Target. Raises TimeoutError otherwise. Repeated
-        polls are cheap: UIA早退出 + OCR tile-diff cache."""
         result = {}
 
         def pred():
@@ -221,18 +253,16 @@ class Locator:
         human_wait_for(pred, max_seconds=timeout, fidget_after=fidget_after)
         return result["target"]
 
-    # -- finder branches ----------------------------------------------------
-
     def _uia_find(self, query):
         t0 = time.monotonic()
         try:
             hit = uia_bridge.find(query, self.window_title,
                                   time_budget=self._uia_budget)
-        except Exception:
+        except Exception as exc:
+            _log.debug("UIA find error: %s", exc)
             hit = None
         took = time.monotonic() - t0
 
-        # adapt the walk budget to this window's tree size
         if hit is None and took >= self._uia_budget * 0.9:
             self._uia_budget = min(12.0, self._uia_budget * 1.6)
         elif hit is not None and took < 0.5:
@@ -241,57 +271,52 @@ class Locator:
         if hit is None and not self._hint_shown and self._looks_like_browser():
             self._hint_shown = True
             print("[humanops] 浏览器窗口 UIA 无结果——Chromium 可能未暴露页面元素。"
-                  "用 --force-renderer-accessibility 启动浏览器后重试，"
-                  "或依赖 OCR 分支。",
+                  "用 --force-renderer-accessibility 启动浏览器后重试，或依赖 OCR 分支。",
                   file=sys.stderr, flush=True)
 
         if hit is None or self._verify_hit(hit, query):
             return hit
-        return None  # stale tree sent us to a ghost; let OCR take over
+        return None
 
     def _looks_like_browser(self):
         title = (self.window_title or "").lower()
         return any(h in title for h in _BROWSER_HINTS)
 
-    def _ocr_find(self, query, *, anchor, dx, dy):
-        img = self._screen_capture()
-        if img is None:
-            return None
-        lines = self._ocr_cache.ocr(img)
+    def _ocr_find(self, query, frame, *, anchor, dx, dy):
+        lines = self._ocr_cache.ocr(frame.img)
         candidates = vision.candidates_from_lines(lines, query)
+        ox, oy = frame.origin
         for t in candidates:
             if anchor is None:
-                # fresh from this very frame — no verification needed
-                return self._to_screen(t)
-            hit = vision._anchor_neighbour(t, anchor, dx, dy)
-            if self._verify_hit(hit, query):  # the offset landing spot was
-                return self._to_screen(hit)   # never text-matched; check it
+                return t.offset(ox, oy)
+            hit = vision._anchor_neighbour(t, anchor, dx, dy).offset(ox, oy)
+            if self._verify_hit(hit, query):
+                return hit
         return None
 
     def _verify_hit(self, target, query):
-        """Cheap self-check: crop the hit's rect and confirm the query's
-        text is really there. Kills stale-UIA ghosts before a click.
-        Uses plain ocr_lines — must NOT touch the tile-diff cache,
-        whose state is keyed to the full frame's size."""
+        """Crop around *target* relative to virtual screen bounds (supports
+        multi-monitor negative coordinates) and confirm *query* text exists."""
         try:
+            vx, vy, vw, vh = virtual_screen_rect()
             pad = max(8, target.h // 2)
-            l, t_ = max(0, target.x - pad), max(0, target.y - pad)
-            img = vision.screenshot((l, t_,
-                                     target.x + target.w + pad,
-                                     target.y + target.h + pad))
-            return bool(vision.candidates_from_lines(
-                vision.ocr_lines(img), query))
-        except Exception:
-            return True  # verification unavailable — trust the finder
+            l = max(vx, target.x - pad)
+            t_ = max(vy, target.y - pad)
+            r = min(vx + vw, target.x + target.w + pad)
+            b = min(vy + vh, target.y + target.h + pad)
+            if r <= l or b <= t_:
+                return False
+            img = vision.screenshot((l, t_, r, b))
+            return bool(vision.candidates_from_lines(vision.ocr_lines(img), query))
+        except ImportError:
+            return True
+        except Exception as exc:
+            _log.warning("verify_hit failed for %r: %s", query, exc)
+            return False
 
     def _capture_region(self):
-        """Region to screenshot: explicit region, else the matched
-        window's rect — OCR/contour cost scales with captured area.
-        The rect comes from a *window caption* match, not from hunting
-        the desktop for a control named like the title (slow, and the
-        3s budget can expire before the right root is even reached)."""
         if self.region or not self.window_title:
-            return self.region          # None = whole screen, by design
+            return self.region
         try:
             rect = uia_bridge.find_window(self.window_title).BoundingRectangle
             return (int(rect.left), int(rect.top),
@@ -299,28 +324,41 @@ class Locator:
         except Exception:
             return None
 
-    def _screen_capture(self):
-        """Screenshot of the capture region — or None when a window-
-        scoped locator cannot resolve its window. It must NOT silently
-        widen to the whole screen: the next "hit" would be some other
-        application's pixels and the click would land there (seen live:
-        a window-title lookup timeout made the locator match a word in
-        the user's own terminal)."""
-        region = self._capture_region()
-        if region is None and self.window_title:
-            return None
-        return vision.screenshot(region)
 
-    def _to_screen(self, t):
-        region = self._capture_region()
-        return t.offset(region[0], region[1]) if region else t
+def act_and_verify(target, action_fn, *, settle=0.25, pixel_threshold=2.0,
+                   retries=1, pad=24, expect=None):
+    """Closed-loop execution primitive: snapshot local region before *action_fn*,
+    execute, wait *settle*, then verify either *expect()* predicate or visible
+    local pixel change (retrying up to *retries* times on no-op)."""
+    vx, vy, vw, vh = virtual_screen_rect()
+    l = max(vx, target.x - pad)
+    t_ = max(vy, target.y - pad)
+    r = min(vx + vw, target.x + target.w + pad)
+    b = min(vy + vh, target.y + target.h + pad)
+    box = (l, t_, r, b)
+
+    last_diff = 0.0
+    for attempt in range(1, retries + 2):
+        before = np.asarray(vision.screenshot(box), dtype=np.int16)
+        action_fn(target)
+        time.sleep(settle)
+        after = np.asarray(vision.screenshot(box), dtype=np.int16)
+        last_diff = float(np.abs(after - before).mean()) if before.shape == after.shape else 255.0
+        if expect is not None:
+            if expect():
+                return ActionResult(True, last_diff >= pixel_threshold, last_diff,
+                                    attempt, target=target, detail="predicate satisfied")
+        elif last_diff >= pixel_threshold:
+            return ActionResult(True, True, last_diff, attempt,
+                                target=target, detail="local visual state changed")
+    return ActionResult(False, False, last_diff, retries + 1,
+                        target=target, detail="no observable state change")
 
 
 _default = Locator()
 
 
 def locate(query, **kw):
-    """Convenience: locate on the whole screen with the shared Locator."""
     return _default.locate(query, **kw)
 
 
@@ -329,8 +367,6 @@ def locate_until(query, **kw):
 
 
 def debug_png(targets, out_png, *, region=None):
-    """QA view: screenshot with every Target boxed and numbered. Only
-    writes a file when you call this — nothing persists by default."""
     from PIL import ImageDraw
 
     img = vision.screenshot(region)

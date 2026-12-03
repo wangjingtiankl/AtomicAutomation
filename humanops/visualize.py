@@ -1,37 +1,17 @@
-"""Eyeball QA for generated movement: plot a recorded trace.
+"""Eyeball QA for generated movement: plot a recorded trace."""
 
-Usage:
-    import humanops
-    from humanops import visualize
-
-    humanops.set_dry_run(True)
-    visualize.start_trace()
-    humanops.human_move_to(600, 400)
-    ...
-    visualize.plot_trace("trace.png")   # position, speed and path plots
-
-Requires matplotlib. Look for: bell-shaped speed humps (not sawtooth),
-gentle curvature, no kinks, speeds in the few-hundred px/s range.
-"""
-
-from . import _backend
+from ._context import current_context
 
 
 def start_trace():
-    """Begin recording every backend action into a fresh trace list."""
-    _backend.trace = []
-    return _backend.trace
+    return current_context().start_trace()
 
 
 def stop_trace():
-    trace = _backend.trace
-    _backend.trace = None
-    return trace
+    return current_context().stop_trace()
 
 
 def plot_trace(trace=None, out_png="trace.png"):
-    """Write a 3-panel QA plot (X/Y over time, speed over time, XY path
-    with click markers) and return the file path."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -40,7 +20,16 @@ def plot_trace(trace=None, out_png="trace.png"):
     if trace is None:
         trace = stop_trace()
     moves = [(t, v[0], v[1]) for t, kind, v in trace if kind == "move"]
-    clicks = [(t, v[0], v[1]) for t, kind, v in trace if kind == "click"]
+    clicks = []
+    last_xy = (0.0, 0.0)
+    for t, kind, v in trace:
+        if kind == "move":
+            last_xy = (v[0], v[1])
+        elif kind in ("click", "mouse_down"):
+            if isinstance(v, tuple) and len(v) >= 2 and isinstance(v[0], (int, float)):
+                clicks.append((t, v[0], v[1]))
+            else:
+                clicks.append((t, last_xy[0], last_xy[1]))
     if len(moves) < 3:
         raise ValueError("trace has too few move events to plot")
 
@@ -56,8 +45,6 @@ def plot_trace(trace=None, out_png="trace.png"):
         speeds.append(d / dt if dt > 0 else 0.0)
     smooth = _moving_average(speeds, 7)
 
-    # break lines across idle gaps (>0.5s) instead of bridging them —
-    # a bridged gap fabricates a fake constant speed while "not moving"
     tx, xx, yy, ss = [ts[0]], [xs[0]], [ys[0]], [smooth[0]]
     for i in range(1, len(moves)):
         if ts[i] - ts[i - 1] > 0.5:
@@ -65,7 +52,7 @@ def plot_trace(trace=None, out_png="trace.png"):
         tx.append(ts[i]), xx.append(xs[i]), yy.append(ys[i]), ss.append(smooth[i])
 
     fig, axes = plt.subplots(3, 1, figsize=(10, 9))
-    axes[1].sharex(axes[0])  # time axis shared; the path panel is its own
+    axes[1].sharex(axes[0])
     axes[0].plot(tx, xx, label="x", lw=0.8)
     axes[0].plot(tx, yy, label="y", lw=0.8)
     for t, x, y in clicks:
@@ -84,7 +71,7 @@ def plot_trace(trace=None, out_png="trace.png"):
         axes[2].legend()
     axes[2].set_ylabel("y (px)")
     axes[2].set_xlabel("x (px)")
-    axes[2].invert_yaxis()  # screen coordinates
+    axes[2].invert_yaxis()
     axes[2].set_aspect("equal")
 
     fig.tight_layout()
