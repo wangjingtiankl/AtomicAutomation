@@ -289,9 +289,10 @@ class Locator:
         for t in candidates:
             if anchor is None:
                 return t.offset(ox, oy)
-            hit = vision._anchor_neighbour(t, anchor, dx, dy).offset(ox, oy)
-            if self._verify_hit(hit, query):
-                return hit
+            # Label *t* came from this fresh frame's OCR; *hit* is the
+            # neighbouring control (often an empty input box), so return it
+            # directly without expecting the label text inside the input box.
+            return vision._anchor_neighbour(t, anchor, dx, dy).offset(ox, oy)
         return None
 
     def _verify_hit(self, target, query):

@@ -154,7 +154,8 @@ def ocr_lines(img):
     import pytesseract
 
     data = pytesseract.image_to_data(
-        Image.fromarray(cv[:, :, ::-1]), output_type=pytesseract.Output.DICT)
+        Image.fromarray(cv[:, :, ::-1]), config="--psm 11",
+        output_type=pytesseract.Output.DICT)
     lines = {}
     for i, n in enumerate(data["text"]):
         if not n.strip() or int(data["conf"][i]) < 40:
