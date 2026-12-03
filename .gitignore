@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Virtual environment (2.6 GB: site-packages + models)
+omni_env/
+
+# Generated outputs
+trace.png
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
