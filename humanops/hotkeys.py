@@ -1,21 +1,18 @@
-"""Keyboard combos and clipboard-driven input with stuck-key protection
-and automatic clipboard restoration."""
+"""Keyboard combos and clipboard-driven input with stuck-key protection,
+sensitive-input redaction, and automatic clipboard restoration."""
 
 from contextlib import ExitStack
 import time
 
 from . import _persona, _random
 from ._backend import hold_key as _hold_key, press as _press
+from ._context import current_context
 from ._random import chance, jitter, spread
 from .mouse import human_click
 
 
 def human_hotkey(*keys):
-    """Press a shortcut like ``human_hotkey("ctrl", "shift", "t")``.
-
-    All modifiers are managed via ``hold_key`` so an abort never leaves
-    Ctrl/Alt/Shift stuck down.
-    """
+    """Press a shortcut like ``human_hotkey("ctrl", "shift", "t")``."""
     if not keys:
         return
     mods, main = keys[:-1], keys[-1]
@@ -34,9 +31,10 @@ def human_hotkey(*keys):
 
 
 def human_paste(text, *, target=None, button="left", sensitive=False,
-                restore_clipboard=True):
-    """Deliver *text* via clipboard with automatic backup/restore and
-    optional Windows Clipboard History exclusion (``sensitive=True``)."""
+                restore_clipboard=True, settle=0.25):
+    """Deliver *text* via clipboard with automatic backup/restore, optional
+    Windows Clipboard History exclusion, and trace/log redaction when
+    ``sensitive=True``."""
     from ._clipboard import temporary_clipboard
 
     if target is not None:
@@ -44,8 +42,9 @@ def human_paste(text, *, target=None, button="left", sensitive=False,
             human_click(*target, button=button)
         else:
             human_click(target, button=button)
-    with temporary_clipboard(text, exclude_history=sensitive,
-                             restore=restore_clipboard):
-        time.sleep(_random.lognormal(0.4 * _persona.tempo(), 0.5, minimum=0.1))
-        human_hotkey("ctrl", "v")
-        time.sleep(jitter(0.2, 0.1, minimum=0.05))
+    with current_context().redacted(sensitive):
+        with temporary_clipboard(text, exclude_history=sensitive,
+                                 restore=restore_clipboard):
+            time.sleep(_random.lognormal(0.4 * _persona.tempo(), 0.5, minimum=0.1))
+            human_hotkey("ctrl", "v")
+            time.sleep(jitter(settle, 0.1, minimum=0.08))

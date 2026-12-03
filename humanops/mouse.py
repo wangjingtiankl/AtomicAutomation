@@ -4,11 +4,12 @@ Grounded in motor-control findings:
 - Fitts' law timing (distance & target width)
 - Minimum-jerk velocity profile with single-stroke fast-in/slow-out skew
 - 2/3 power law curvature deceleration
-- High-resolution ~125Hz pacing via Win32 timeBeginPeriod(1) + perf_counter
-- 8-12 Hz physiological tremor driven by actual elapsed wall-clock dt
+- Hardware-faithful ~125Hz polling cadence (8ms ± 5%)
+- 8-12 Hz physiological tremor
 - Ballistic main stroke + corrective submovement + occasional overshoot
 - 2D truncated Gaussian click distribution inside Target bounding boxes
-  and occasional 1px micro-slip during button hold
+  and smooth multi-step micro-slip during button hold
+- Pure plan_stroke() / plan_move_to() generators decoupled from execution
 """
 
 from bisect import bisect
@@ -24,39 +25,100 @@ from ._backend import (
 from ._random import chance, clamp, jitter, randint, spread
 from ._target import Target
 from ._win32 import high_res_timer, precise_sleep
+from .plan import ActionStep, run_plan
+
+
+def plan_stroke(start, end, dist, *, quick=False, pace=1.0, tremor=1.0,
+                pauses=0, width=60.0):
+    """Pure generator producing ``ActionStep`` items for one smooth stroke
+    without sleeping or touching the OS."""
+    duration = (_fitts(dist, width) * jitter(1.0, 0.18, minimum=0.55) * pace
+                * _session.slowdown() * _persona.tempo())
+    if quick:
+        duration *= 0.5
+    dt_target = 0.008  # 125Hz hardware polling baseline
+    steps = max(4, int(duration / dt_target))
+    skew = spread(0.75, 0.95)
+    c1, c2 = _control_points(start, end, dist)
+    warp = _curvature_warp(start, c1, c2, end)
+    pause_at = {randint(1, steps - 1) for _ in range(pauses)}
+    phase = spread(0, 2 * math.pi)
+    omega = spread(8, 12) * 2 * math.pi
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    norm = math.hypot(dx, dy) or 1.0
+    perp = (-dy / norm, dx / norm)
+
+    out = []
+    for i in range(1, steps + 1):
+        frac = i / steps
+        s = frac ** skew
+        u = warp(_min_jerk(min(s, 1.0)))
+        px, py = _bezier(start, c1, c2, end, u)
+        step_dt = dt_target * spread(0.95, 1.05)  # hardware-faithful narrow jitter
+        amp = (0.35 + dist * 0.002) * tremor * (1.0 - frac) ** 1.5
+        phase += omega * step_dt
+        wobble = math.sin(phase) * amp + jitter(0.0, amp * 0.25)
+        out.append(ActionStep(
+            "move_to",
+            (px + perp[0] * wobble, py + perp[1] * wobble),
+            delay_after=step_dt,
+            precise=True,
+        ))
+        if i in pause_at:
+            out.append(ActionStep(
+                "noop",
+                delay_after=_random.lognormal(0.1, 0.5, minimum=0.04),
+                precise=False,
+            ))
+    return out
+
+
+def plan_move_to(x, y=None, *, start=None, width=60.0):
+    """Pure generator for a complete human_move_to trajectory."""
+    cur = start if start is not None else _position()
+    if isinstance(x, Target):
+        target = _sample_target_point(x, cur)
+        width = max(8.0, float(min(x.w, x.h)))
+    else:
+        target = (float(x), float(y))
+
+    dist = math.dist(cur, target)
+    if dist < 2:
+        return [ActionStep("move_to", target)]
+
+    plan = []
+    if chance(0.7):
+        plan.append(ActionStep(
+            "noop",
+            delay_after=_random.lognormal(0.22 * _persona.tempo(), 0.4, minimum=0.06),
+        ))
+
+    unsteady = _persona.unsteadiness()
+    over = _overshoot_amount(dist, unsteady)
+    aim = _extend(cur, target, over) if over else _aim_point(target, dist, unsteady)
+    plan.extend(plan_stroke(cur, aim, math.dist(cur, aim), width=width, tremor=unsteady))
+    if over:
+        plan.extend(plan_stroke(aim, target, math.dist(aim, target), quick=True))
+    else:
+        err = math.dist(aim, target)
+        if err >= 1.5:
+            plan.extend(plan_stroke(aim, target, err, quick=True))
+
+    if chance(0.25):
+        plan.append(ActionStep("noop", delay_after=spread(0.04, 0.15)))
+    return plan
 
 
 def human_move_to(x, y=None, *, width=60.0):
     """Move from the current position to (x, y) — or a Target — along a
     smooth human-like trajectory."""
-    if isinstance(x, Target):
-        target = _sample_target_point(x, _position())
-        width = max(8.0, float(min(x.w, x.h)))
-    else:
-        target = (float(x), float(y))
-
-    start = _position()
-    dist = math.dist(start, target)
-    if dist < 2:
-        _move_to(*target)
-        return
-
-    if chance(0.7):
-        time.sleep(_random.lognormal(0.22 * _persona.tempo(), 0.4, minimum=0.06))
-
-    unsteady = _persona.unsteadiness()
-    over = _overshoot_amount(dist, unsteady)
-    aim = _extend(start, target, over) if over else _aim_point(target, dist, unsteady)
-    _stroke(start, aim, math.dist(start, aim), width=width, tremor=unsteady)
-    if over:
-        _stroke(aim, target, math.dist(aim, target), quick=True)
-    else:
-        err = math.dist(aim, target)
-        if err >= 1.5:
-            _stroke(aim, target, err, quick=True)
-
-    if chance(0.25):
-        time.sleep(spread(0.04, 0.15))
+    steps = plan_move_to(x, y, width=width)
+    run_plan(
+        steps,
+        sleep_fn=time.sleep,
+        precise_sleep_fn=precise_sleep,
+        use_high_res_timer=True,
+    )
 
 
 def nudge(dx, dy):
@@ -65,17 +127,17 @@ def nudge(dx, dy):
     dist = math.hypot(dx, dy)
     if dist < 0.5:
         return
-    _stroke((px, py), (px + dx, py + dy), dist, quick=True, tremor=0.5)
+    steps = plan_stroke((px, py), (px + dx, py + dy), dist, quick=True, tremor=0.5)
+    run_plan(
+        steps,
+        sleep_fn=time.sleep,
+        precise_sleep_fn=precise_sleep,
+        use_high_res_timer=True,
+    )
 
 
 def human_click(x, y=None, *, button="left", clicks=1, target_size=None):
-    """Move like a human, settle, then press.
-
-    Accepts either ``human_click(x, y)`` or ``human_click(target)`` — when
-    given a ``Target``, samples the landing point from a 2D truncated
-    Gaussian inside the safe inner 60% of the box (slightly biased toward
-    the approach side) instead of collapsing every click onto center.
-    """
+    """Move like a human, settle, then press."""
     if isinstance(x, Target):
         t = x
         px, py = _sample_target_point(t, _position())
@@ -120,9 +182,17 @@ def human_drag(start, end, *, button="left"):
     with _hold_mouse(button):
         time.sleep(jitter(0.06, 0.02, minimum=0.03))
         nudge(spread(-1.5, 1.5), spread(-1.5, 1.5))
-        _stroke(start, end, math.dist(start, end),
-                pace=1.6, tremor=0.3 * _persona.unsteadiness(),
-                pauses=randint(0, 2))
+        steps = plan_stroke(
+            start, end, math.dist(start, end),
+            pace=1.6, tremor=0.3 * _persona.unsteadiness(),
+            pauses=randint(0, 2),
+        )
+        run_plan(
+            steps,
+            sleep_fn=time.sleep,
+            precise_sleep_fn=precise_sleep,
+            use_high_res_timer=True,
+        )
         time.sleep(jitter(0.1, 0.04, minimum=0.04))
     if chance(0.4):
         nudge(spread(-2, 2), spread(-2, 2))
@@ -133,18 +203,25 @@ def _press_button(button):
     with _hold_mouse(button):
         hold = _random.lognormal(0.09 * _persona.tempo(), 0.3, minimum=0.035)
         if chance(0.30) and hold > 0.05:
-            first = hold * spread(0.35, 0.65)
+            first = hold * spread(0.35, 0.55)
             time.sleep(first)
             px, py = _position()
-            _move_to(px + spread(-1.2, 1.2), py + spread(-1.2, 1.2))
-            time.sleep(max(0.01, hold - first))
+            sx, sy = spread(-1.2, 1.2), spread(-1.2, 1.2)
+            # Smooth 3-step micro-interpolation instead of a single-frame jump
+            sub_steps = 3
+            step_dt = min(0.008, max(0.004, (hold - first) / (sub_steps + 1)))
+            for k in range(1, sub_steps + 1):
+                frac = k / sub_steps
+                _move_to(px + sx * frac, py + sy * frac)
+                precise_sleep(step_dt)
+            rem = hold - first - step_dt * sub_steps
+            if rem > 0.005:
+                time.sleep(rem)
         else:
             time.sleep(hold)
 
 
 def _sample_target_point(t: Target, start):
-    """2D truncated Gaussian inside the safe interior (60%) of *t*, slightly
-    biased toward the cursor's approach side."""
     cx, cy = t.x + t.w / 2.0, t.y + t.h / 2.0
     dx, dy = start[0] - cx, start[1] - cy
     norm = math.hypot(dx, dy) or 1.0
@@ -178,46 +255,17 @@ def _extend(start, end, amount):
 
 def _stroke(start, end, dist, *, quick=False, pace=1.0, tremor=1.0, pauses=0,
             width=60.0):
-    """Trace one smooth stroke from *start* to *end* at ~125Hz pacing.
-
-    Fixes the per-step random skew bug: ``skew`` is sampled once per stroke
-    so ``s`` is strictly monotonic, and tremor phase advances with actual
-    elapsed wall-clock time.
-    """
-    duration = (_fitts(dist, width) * jitter(1.0, 0.18, minimum=0.55) * pace
-                * _session.slowdown() * _persona.tempo())
-    if quick:
-        duration *= 0.5
-    dt_target = 0.008
-    steps = max(4, int(duration / dt_target))
-    skew = spread(0.75, 0.95)
-    c1, c2 = _control_points(start, end, dist)
-    warp = _curvature_warp(start, c1, c2, end)
-    pause_at = {randint(1, steps - 1) for _ in range(pauses)}
-    phase = spread(0, 2 * math.pi)
-    omega = spread(8, 12) * 2 * math.pi
-    dx, dy = end[0] - start[0], end[1] - start[1]
-    norm = math.hypot(dx, dy) or 1.0
-    perp = (-dy / norm, dx / norm)
-
-    with high_res_timer(1):
-        prev_t = time.perf_counter()
-        for i in range(1, steps + 1):
-            frac = i / steps
-            s = frac ** skew
-            u = warp(_min_jerk(min(s, 1.0)))
-            px, py = _bezier(start, c1, c2, end, u)
-            now = time.perf_counter()
-            real_dt = max(0.001, now - prev_t)
-            prev_t = now
-            amp = (0.35 + dist * 0.002) * tremor * (1.0 - frac) ** 1.5
-            phase += omega * real_dt
-            wobble = math.sin(phase) * amp + jitter(0.0, amp * 0.25)
-            _move_to(px + perp[0] * wobble, py + perp[1] * wobble)
-            precise_sleep(dt_target * spread(0.85, 1.15))
-            if i in pause_at:
-                time.sleep(_random.lognormal(0.1, 0.5, minimum=0.04))
-                prev_t = time.perf_counter()
+    """Backward-compatible helper executing ``plan_stroke`` synchronously."""
+    steps = plan_stroke(
+        start, end, dist, quick=quick, pace=pace,
+        tremor=tremor, pauses=pauses, width=width,
+    )
+    run_plan(
+        steps,
+        sleep_fn=time.sleep,
+        precise_sleep_fn=precise_sleep,
+        use_high_res_timer=True,
+    )
 
 
 def _fitts(dist, width=60.0):

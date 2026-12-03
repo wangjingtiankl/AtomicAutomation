@@ -1,34 +1,33 @@
 """Shared Win32 helpers: Per-Monitor DPI V2, safe EnumWindows, focus guard,
-and high-resolution timer pacing.
+portable high-resolution timer pacing, and optional emergency-stop hotkey.
 
-Safe to import on non-Windows platforms — all OS calls degrade to no-ops
-so dry-run, layout parsing, and unit tests run anywhere.
+Compatibility-first: avoids OS-version-locked APIs (such as Windows 10 1803+
+waitable timer flags). All Windows calls degrade to safe no-ops on non-Windows
+platforms so dry-run, layout parsing, and unit tests run anywhere.
 """
 
 from contextlib import contextmanager
 import sys
+import threading
 import time
 
 IS_WIN = sys.platform == "win32"
 
 _dpi_done = False
+_sleep_overshoot_est = 0.0005  # adaptive estimate of time.sleep overshoot (s)
 
 
 def ensure_dpi_aware():
-    """Enable Per-Monitor DPI Awareness V2 so screenshots, UIA rects, and
-    SendInput coordinates share one physical-pixel coordinate space even on
-    mixed-DPI multi-monitor setups."""
+    """Enable best-available DPI awareness (PMv2 -> PMv1 -> System)."""
     global _dpi_done
     if _dpi_done or not IS_WIN:
         return
     import ctypes
 
     try:
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         try:
-            # PROCESS_PER_MONITOR_DPI_AWARE = 2
             ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:
             try:
@@ -55,11 +54,7 @@ def virtual_screen_rect():
 
 
 def enum_visible_windows(*, title_substring=None, point=None):
-    """Return visible, non-hung top-level HWNDs matching optional filters.
-
-    Single shared implementation replacing duplicated EnumWindows callbacks
-    across uia_bridge and virtual. Never blocks on hung processes.
-    """
+    """Return visible, non-hung top-level HWNDs matching optional filters."""
     if not IS_WIN:
         return []
     import ctypes
@@ -121,8 +116,8 @@ def set_foreground_hwnd(hwnd):
 
 @contextmanager
 def high_res_timer(period_ms=1):
-    """Temporarily raise Windows timer resolution to 1ms so short sleeps
-    (e.g. 8ms / 125Hz mouse ticks) are not quantized to 15.625ms."""
+    """Temporarily raise Windows multimedia timer resolution to 1ms using
+    standard winmm.timeBeginPeriod (available on all Windows versions)."""
     if not IS_WIN:
         yield
         return
@@ -145,18 +140,74 @@ def high_res_timer(period_ms=1):
                 pass
 
 
-def precise_sleep(seconds):
-    """Sleep with sub-millisecond tail spin so 125Hz pacing stays accurate."""
+def precise_sleep(seconds, *, max_spin=0.0005):
+    """Sleep with a narrow adaptive tail-spin (default <=0.5ms) so 125Hz pacing
+    stays accurate while keeping CPU spin overhead minimal across all OS versions."""
+    global _sleep_overshoot_est
     if seconds <= 0:
         return
-    if seconds <= 0.002:
-        end = time.perf_counter() + seconds
-        while time.perf_counter() < end:
-            pass
-        return
     end = time.perf_counter() + seconds
-    coarse = seconds - 0.0015
-    if coarse > 0:
+    tail = min(max_spin, max(0.0002, _sleep_overshoot_est))
+    coarse = seconds - tail
+    if coarse > 0.001:
+        t0 = time.perf_counter()
         time.sleep(coarse)
+        actual = time.perf_counter() - t0
+        overshoot = max(0.0, actual - coarse)
+        _sleep_overshoot_est = min(max_spin, _sleep_overshoot_est * 0.8 + overshoot * 0.2)
     while time.perf_counter() < end:
         pass
+
+
+class EmergencyStopWatcher:
+    """Lightweight background hotkey poller using universal GetAsyncKeyState.
+
+    Default combo: Ctrl + Alt + Pause (VK 0x11, 0x12, 0x13).
+    Sets *cancel_event* (and invokes optional *on_trigger*) when pressed.
+    Safe no-op on non-Windows platforms.
+    """
+
+    DEFAULT_VKS = (0x11, 0x12, 0x13)  # Ctrl + Alt + Pause
+
+    def __init__(self, cancel_event=None, *, vks=None, poll_interval=0.05, on_trigger=None):
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self.vks = tuple(vks) if vks is not None else self.DEFAULT_VKS
+        self.poll_interval = max(0.01, float(poll_interval))
+        self._on_trigger = on_trigger
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if not IS_WIN or self._thread is not None:
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="humanops-estop", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+            self._thread = None
+
+    def _run(self):
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        while not self._stop.is_set():
+            try:
+                if all(u32.GetAsyncKeyState(vk) & 0x8000 for vk in self.vks):
+                    self.cancel_event.set()
+                    if self._on_trigger is not None:
+                        self._on_trigger()
+                    return
+            except Exception:
+                return
+            self._stop.wait(self.poll_interval)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()

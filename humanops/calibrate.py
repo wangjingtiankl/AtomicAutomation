@@ -1,17 +1,15 @@
-"""Record anonymized real user input and fit a Persona from it.
-
-Privacy-safe by design: never stores plaintext typed characters on disk
-(only records ``cls: "char" | "backspace" | "other"`` plus press/release
-timestamps for Dwell/Flight calibration). Fixes the missing ``import time``.
-"""
+"""Record anonymized real user input and fit a Persona from it."""
 
 import json
+import logging
 import math
 from pathlib import Path
 import statistics
 import time
 
 from ._persona import Persona
+
+_log = logging.getLogger("humanops.calibrate")
 
 _REF_KEY_INTERVAL = 0.10
 _REF_CRUISE_SPEED = 780.0
@@ -31,8 +29,7 @@ def _classify_key(key):
 
 
 def record(seconds, out_path):
-    """Record anonymized mouse moves, clicks, and key press/release timing
-    for *seconds*, then dump to *out_path* as JSON."""
+    """Record anonymized mouse moves, clicks, and key press/release timing."""
     from pynput import keyboard, mouse
 
     events = []
@@ -57,17 +54,16 @@ def record(seconds, out_path):
     k_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     m_listener.start()
     k_listener.start()
-    print(f"recording anonymized timing for {seconds}s — type and move around normally...")
+    _log.info("recording anonymized timing for %ss — type and move around normally...", seconds)
     time.sleep(seconds)
     m_listener.stop()
     k_listener.stop()
     Path(out_path).write_text(json.dumps(events), encoding="utf-8")
-    print(f"{len(events)} events -> {out_path}")
+    _log.info("recorded %d events -> %s", len(events), out_path)
     return out_path
 
 
 def suggest_persona(source):
-    """Fit a Persona from an anonymized (or legacy) recorded event file/list."""
     events = source if isinstance(source, list) else json.loads(
         Path(source).read_text(encoding="utf-8"))
 

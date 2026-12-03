@@ -1,13 +1,6 @@
-"""Human-like typing: digraph rhythm, Dwell Time, Key Rollover, word bursts,
-and realistic late-noticed typos.
-
-- Timing is lognormal, modulated by digraph difficulty, word position,
-  and AR(1) groove momentum.
-- Real keystroke dynamics: each character holds for a realistic 50-110ms
-  dwell time when emitting via native key_down/key_up (with optional
-  alternating-hand key rollover), while preserving exact byte-for-byte
-  delivery and full compatibility with test shims.
-"""
+"""Human-like typing: digraph rhythm, full-ASCII Dwell Time & Shift chords,
+alternating-hand Key Rollover, word bursts, realistic late-noticed typos,
+sensitive input redaction, and pure ``plan_type`` generator."""
 
 import time
 
@@ -19,7 +12,9 @@ from ._backend import (
     press as _press,
     write as _write,
 )
+from ._context import current_context
 from ._random import chance, choice, jitter, lognormal, randint, spread
+from .plan import ActionStep
 
 _NEIGHBORS = {
     "q": "wa", "w": "qeas", "e": "wrsd", "r": "etdf", "t": "ryfg", "y": "tugh",
@@ -36,6 +31,15 @@ _RIGHT_HAND = set("yuiophjklnm67890")
 _FAST_DIGRAPHS = {"th", "he", "in", "er", "an", "re", "on", "ti", "en", "es"}
 _SLOW_DIGRAPHS = {"we", "lo", "po", "ju", "yp", "bq", "uq"}
 
+# US-QWERTY shifted symbols -> base physical key
+_SHIFT_MAP = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
+    "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+    "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\",
+    ":": ";", '"': "'", "<": ",", ">": ".", "?": "/", "~": "`",
+}
+_DIRECT_PUNCT = set(" ;=,-./`[\\]'")
+
 
 def _alternating_hands(a, b):
     al, bl = a.lower(), b.lower()
@@ -44,72 +48,151 @@ def _alternating_hands(a, b):
     )
 
 
-def _emit_char(ch, *, dwell_ms=None, key_dynamics=False):
-    if key_dynamics and len(ch) == 1 and ("a" <= ch <= "z" or "0" <= ch <= "9"):
-        dwell = (dwell_ms / 1000.0) if dwell_ms is not None else lognormal(
-            0.072 * _persona.tempo(), 0.25, minimum=0.032
-        )
-        with _hold_key(ch):
-            time.sleep(dwell)
+def _physical_key(ch):
+    """Map an ASCII character to ``(key_name, needs_shift)`` or ``(None, False)``."""
+    if len(ch) != 1:
+        return (None, False)
+    if ch == " ":
+        return ("space", False)
+    if "a" <= ch <= "z" or "0" <= ch <= "9":
+        return (ch, False)
+    if "A" <= ch <= "Z":
+        return (ch.lower(), True)
+    if ch in _DIRECT_PUNCT:
+        return (ch, False)
+    if ch in _SHIFT_MAP:
+        return (_SHIFT_MAP[ch], True)
+    return (None, False)
+
+
+def _sample_dwell(ch=None):
+    base = 0.068 if ch == " " else 0.074
+    return lognormal(base * _persona.tempo(), 0.25, minimum=0.032)
+
+
+def _press_with_dwell(key, *, key_dynamics=False):
+    if key_dynamics:
+        with _hold_key(key):
+            time.sleep(_sample_dwell(key))
     else:
+        _press(key)
+
+
+def _emit_char(ch, *, dwell_ms=None, key_dynamics=False):
+    if not key_dynamics:
         _write(ch)
+        return
+    phys, needs_shift = _physical_key(ch)
+    if phys is None:
+        _write(ch)
+        return
+    dwell = (dwell_ms / 1000.0) if dwell_ms is not None else _sample_dwell(ch)
+    if needs_shift:
+        with _hold_key("shift"):
+            time.sleep(lognormal(0.032 * _persona.tempo(), 0.25, minimum=0.015))
+            with _hold_key(phys):
+                time.sleep(dwell)
+            time.sleep(lognormal(0.025 * _persona.tempo(), 0.25, minimum=0.010))
+    else:
+        with _hold_key(phys):
+            time.sleep(dwell)
 
 
-def human_type(text, *, typo_rate=0.03, base_delay=0.10, key_dynamics=False):
-    """Type *text* one character at a time. Delivered text is always
-    exactly *text*.
-
-    Set ``key_dynamics=True`` in live runs to emit explicit key_down/key_up
-    dwell times and alternating-hand rollover on ASCII alphanumerics.
-    """
-    typo_rate *= _session.slowdown()
-    base_delay *= _session.slowdown()
-    typo_rate *= _persona.error_rate()
-    base_delay *= _persona.tempo()
+def plan_type(text, *, typo_rate=0.03, base_delay=0.10, key_dynamics=True):
+    """Pure generator producing ``ActionStep`` sequence for typing *text*."""
+    typo_rate *= _session.slowdown() * _persona.error_rate()
+    base_delay *= _session.slowdown() * _persona.tempo()
+    steps = []
     next_break = randint(8, 20)
     momentum = 0.0
-    i = 0
-    while i < len(text):
-        ch = text[i]
+    for i, ch in enumerate(text):
         if ch in ("\n", "\t"):
-            _press("enter" if ch == "\n" else "tab")
-            time.sleep(jitter(0.3, 0.15, minimum=0.1))
-            i += 1
+            k = "enter" if ch == "\n" else "tab"
+            if key_dynamics:
+                steps.append(ActionStep("key_down", (k,), delay_after=_sample_dwell(k)))
+                steps.append(ActionStep("key_up", (k,), delay_after=jitter(0.3, 0.15, minimum=0.1)))
+            else:
+                steps.append(ActionStep("press", (k,), delay_after=jitter(0.3, 0.15, minimum=0.1)))
             continue
-
-        if ch.isalpha() and chance(typo_rate):
-            i = _typo_and_fix(text, i, base_delay, key_dynamics=key_dynamics)
-            momentum *= 0.5
-            continue
-
-        if (
-            key_dynamics
-            and i + 1 < len(text)
-            and _alternating_hands(ch, text[i + 1])
-            and ("a" <= ch <= "z")
-            and ("a" <= text[i + 1] <= "z")
-            and chance(0.28)
-            and not chance(typo_rate)
-        ):
-            nxt_ch = text[i + 1]
-            with _hold_key(ch):
-                time.sleep(lognormal(0.045 * _persona.tempo(), 0.25, minimum=0.018))
-                with _hold_key(nxt_ch):
-                    time.sleep(lognormal(0.035 * _persona.tempo(), 0.25, minimum=0.015))
-            time.sleep(_char_pause(text, i + 1, base_delay, momentum))
-            i += 2
-            next_break -= 2
-            continue
-
-        _emit_char(ch, key_dynamics=key_dynamics)
-        time.sleep(_char_pause(text, i, base_delay, momentum))
+        phys, needs_shift = _physical_key(ch) if key_dynamics else (None, False)
+        pause = _char_pause(text, i, base_delay, momentum)
+        if phys is not None:
+            dwell = _sample_dwell(ch)
+            if needs_shift:
+                steps.append(ActionStep("key_down", ("shift",), delay_after=lognormal(0.032 * _persona.tempo(), 0.25, minimum=0.015)))
+                steps.append(ActionStep("key_down", (phys,), delay_after=dwell))
+                steps.append(ActionStep("key_up", (phys,), delay_after=lognormal(0.025 * _persona.tempo(), 0.25, minimum=0.010)))
+                steps.append(ActionStep("key_up", ("shift",), delay_after=pause))
+            else:
+                steps.append(ActionStep("key_down", (phys,), delay_after=dwell))
+                steps.append(ActionStep("key_up", (phys,), delay_after=pause))
+        else:
+            steps.append(ActionStep("write", (ch,), delay_after=pause))
         momentum = max(-0.3, min(0.3, momentum * 0.92 + jitter(0.0, 0.06)))
         next_break -= 1
         if next_break <= 0:
-            time.sleep(spread(0.3, 1.2))
+            steps.append(ActionStep("noop", delay_after=spread(0.3, 1.2)))
             momentum *= 0.5
             next_break = randint(8, 20)
-        i += 1
+    return steps
+
+
+def human_type(text, *, typo_rate=0.03, base_delay=0.10, key_dynamics=False,
+               redact=False):
+    """Type *text* one character at a time. Delivered text is always exact.
+
+    Set ``key_dynamics=True`` to emit realistic dwell times across all ASCII
+    keys (letters, digits, space, punctuation, Shift chords, Enter/Tab) plus
+    alternating-hand rollover. Set ``redact=True`` for passwords/secrets so
+    plaintext is never written into traces or logs.
+    """
+    with current_context().redacted(redact):
+        eff_typo = typo_rate * _session.slowdown() * _persona.error_rate()
+        eff_delay = base_delay * _session.slowdown() * _persona.tempo()
+        next_break = randint(8, 20)
+        momentum = 0.0
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if ch in ("\n", "\t"):
+                _press_with_dwell("enter" if ch == "\n" else "tab", key_dynamics=key_dynamics)
+                time.sleep(jitter(0.3, 0.15, minimum=0.1))
+                i += 1
+                continue
+
+            if ch.isalpha() and chance(eff_typo):
+                i = _typo_and_fix(text, i, eff_delay, key_dynamics=key_dynamics)
+                momentum *= 0.5
+                continue
+
+            if (
+                key_dynamics
+                and i + 1 < len(text)
+                and _alternating_hands(ch, text[i + 1])
+                and ("a" <= ch <= "z")
+                and ("a" <= text[i + 1] <= "z")
+                and chance(0.28)
+                and not chance(eff_typo)
+            ):
+                nxt_ch = text[i + 1]
+                with _hold_key(ch):
+                    time.sleep(lognormal(0.045 * _persona.tempo(), 0.25, minimum=0.018))
+                    with _hold_key(nxt_ch):
+                        time.sleep(lognormal(0.035 * _persona.tempo(), 0.25, minimum=0.015))
+                time.sleep(_char_pause(text, i + 1, eff_delay, momentum))
+                i += 2
+                next_break -= 2
+                continue
+
+            _emit_char(ch, key_dynamics=key_dynamics)
+            time.sleep(_char_pause(text, i, eff_delay, momentum))
+            momentum = max(-0.3, min(0.3, momentum * 0.92 + jitter(0.0, 0.06)))
+            next_break -= 1
+            if next_break <= 0:
+                time.sleep(spread(0.3, 1.2))
+                momentum *= 0.5
+                next_break = randint(8, 20)
+            i += 1
 
 
 def human_press_hold(key, seconds=None, *, taps_after=None):
@@ -161,7 +244,7 @@ def _typo_and_fix(text, i, base_delay, *, key_dynamics=False):
     time.sleep(lognormal(0.3, 0.4, minimum=0.1))
 
     for _ in range(len(wrong_seq) + len(extra)):
-        _press("backspace")
+        _press_with_dwell("backspace", key_dynamics=key_dynamics)
         time.sleep(spread(0.07, 0.15))
     time.sleep(jitter(0.1, 0.04, minimum=0.04))
 

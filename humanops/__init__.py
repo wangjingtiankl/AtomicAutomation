@@ -1,22 +1,36 @@
 """humanops — reusable human-like GUI automation kernel.
 
 Architecture:
-    Context     — HumanOpsContext (de-globalized persona/session/rng/backend/trace)
-    Backends    — InputBackend protocol, SendInputBackend, HIDBridgeBackend, DryRun
-    Perception  — Locator, Frame, ScreenMap, layout.parse, OmniParser, act_and_verify
-    Actions     — mouse, typing (dwell+rollover), typing_ime, hotkeys, select, scroll, wait
+    Context     — HumanOpsContext (persona/session/rng/backend/trace/focus/cancel/redact)
+    Backends    — InputBackend, SendInputBackend, HIDBridgeBackend (closed-loop), DryRun
+    Planning    — ActionStep, plan_move_to, plan_type, plan_scroll, run_plan, run_plan_async
+    Perception  — Locator, Finder, Frame, ScreenMap, layout.parse, OmniParser, act_and_verify
+    Actions     — mouse, typing (full-ASCII dwell+Shift+rollover), typing_ime, hotkeys, select, scroll, wait
     Virtual     — vclick, vtype, vscroll (UIA / PostMessage channel)
     QA & Audit  — calibrate (anonymized), visualize, audit (statistical gate)
 """
 
-from . import _backend, _context, _persona, _session, audit, layout, virtual
-from ._backend import HIDBridgeBackend, InputBackend, SendInputBackend, set_backend
-from ._context import HumanOpsContext, current_context
+from . import _backend, _context, _persona, _session, audit, layout, plan, virtual
+from ._backend import (
+    FailSafeAbort,
+    HIDBridgeBackend,
+    InputBackend,
+    SendInputBackend,
+    set_backend,
+)
+from ._context import (
+    ActionCancelled,
+    FocusLostError,
+    HumanOpsContext,
+    current_context,
+)
 from ._target import Target
+from ._win32 import EmergencyStopWatcher
 from .hotkeys import human_hotkey, human_paste
 from .layout import LayoutDocument, parse as parse_layout
 from .locate import (
     ActionResult,
+    Finder,
     Frame,
     Locator,
     ScreenMap,
@@ -25,11 +39,12 @@ from .locate import (
     locate,
     locate_until,
 )
-from .mouse import human_click, human_drag, human_hover, human_move_to
+from .mouse import human_click, human_drag, human_hover, human_move_to, plan_move_to
 from .omni_bridge import OmniParser
-from .scroll import human_scroll
+from .plan import ActionStep, run_plan, run_plan_async
+from .scroll import human_scroll, plan_scroll
 from .select import human_select_paragraph, human_select_range, human_select_word
-from .typing import human_press_hold, human_type
+from .typing import human_press_hold, human_type, plan_type
 from .typing_ime import hanzi_to_pinyin, human_type_ime
 from .virtual import vclick, vscroll, vtype
 from .wait import human_find, human_read_pause, human_wait_for
@@ -39,7 +54,7 @@ Session = _session.Session
 
 
 def set_dry_run(on):
-    """Log every action to stderr instead of driving the real screen."""
+    """Log every action instead of driving the real screen."""
     _backend.set_dry_run(bool(on))
 
 
@@ -69,14 +84,25 @@ def maybe_distraction(**kwargs):
 __all__ = [
     "HumanOpsContext",
     "current_context",
+    "FocusLostError",
+    "ActionCancelled",
+    "FailSafeAbort",
+    "EmergencyStopWatcher",
     "InputBackend",
     "SendInputBackend",
     "HIDBridgeBackend",
     "set_backend",
+    "ActionStep",
+    "run_plan",
+    "run_plan_async",
+    "plan_move_to",
+    "plan_type",
+    "plan_scroll",
     "Session",
     "Persona",
     "Target",
     "Frame",
+    "Finder",
     "ActionResult",
     "ScreenMap",
     "LayoutDocument",
@@ -115,5 +141,6 @@ __all__ = [
     "vscroll",
     "audit",
     "layout",
+    "plan",
     "virtual",
 ]

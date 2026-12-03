@@ -1,43 +1,45 @@
 """Screen capture and local visual element detection.
 
-Upgrades over v0.1:
-- Per-Monitor DPI Awareness V2 via _win32.ensure_dpi_aware()
-- Optional fast capture via ``mss`` (falls back cleanly to PIL ImageGrab)
-- Vectorized ``CachedOCR`` tile diffing (cv2.absdiff + padded crops + IoU
-  deduplication to prevent duplicate/truncated ghost lines across tile borders)
-- Grayscale fast multi-scale template matching
+- Per-Monitor DPI Awareness via _win32.ensure_dpi_aware()
+- Thread-local ``mss`` fast capture (safe under ThreadPoolExecutor) with PIL fallback
+- Vectorized ``CachedOCR`` with zero-copy RGB->GRAY conversion, dirty-ratio
+  full-frame short-circuit, padded crops, and IoU deduplication
+- Grayscale fast multi-scale template matching with early exit
 """
 
 import ctypes
+import threading
 import numpy as np
 from PIL import Image, ImageGrab
 
 from ._target import Target
 from ._win32 import IS_WIN, ensure_dpi_aware, virtual_screen_rect
 
-_mss_ctx = None
+_mss_local = threading.local()
+
+
+def _get_mss():
+    import mss
+
+    ctx = getattr(_mss_local, "ctx", None)
+    if ctx is None:
+        ctx = mss.mss()
+        _mss_local.ctx = ctx
+    return ctx
 
 
 def screenshot(region=None):
-    """Grab the screen (or (left, top, right, bottom) crop) as PIL RGB.
-
-    Uses ``mss`` when installed (~5ms), falling back to full-virtual-screen
-    ``ImageGrab.grab(all_screens=True)`` cropped relative to virtual origin.
-    """
+    """Grab the screen (or (left, top, right, bottom) crop) as PIL RGB."""
     ensure_dpi_aware()
-    global _mss_ctx
     try:
-        import mss
-
-        if _mss_ctx is None:
-            _mss_ctx = mss.mss()
+        sct = _get_mss()
         if region:
             l, t, r, b = region
             mon = {"left": int(l), "top": int(t),
                    "width": max(1, int(r - l)), "height": max(1, int(b - t))}
         else:
-            mon = _mss_ctx.monitors[0]
-        raw = _mss_ctx.grab(mon)
+            mon = sct.monitors[0]
+        raw = sct.grab(mon)
         return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         pass
@@ -94,6 +96,14 @@ def to_cv(img):
     """PIL RGB -> OpenCV BGR ndarray."""
     arr = np.asarray(img.convert("RGB"))
     return arr[:, :, ::-1].copy()
+
+
+def _to_gray(img):
+    """Fast PIL RGB -> OpenCV grayscale without an intermediate BGR copy."""
+    import cv2
+
+    rgb = np.asarray(img.convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
 
 _ocr = None
@@ -245,20 +255,22 @@ def _box_iou(a, b):
 
 
 class CachedOCR:
-    """Vectorized tile-diffing OCR cache with border padding and IoU dedup."""
+    """Vectorized tile-diffing OCR cache with zero-copy grayscale diff,
+    dirty-ratio full-frame short-circuit, border padding, and IoU dedup."""
 
-    def __init__(self, *, tile=160, dirty_threshold=6.0, pad=24):
+    def __init__(self, *, tile=160, dirty_threshold=6.0, pad=24,
+                 full_reocr_ratio=0.5):
         self.tile = tile
         self.dirty_threshold = dirty_threshold
         self.pad = pad
+        self.full_reocr_ratio = float(full_reocr_ratio)
         self._prev_gray = None
         self._lines = []
 
     def ocr(self, img):
         import cv2
 
-        cv = to_cv(img)
-        gray = cv2.cvtColor(cv, cv2.COLOR_BGR2GRAY)
+        gray = _to_gray(img)
         h, w = gray.shape
         if self._prev_gray is None or self._prev_gray.shape != gray.shape:
             self._prev_gray = gray
@@ -275,6 +287,13 @@ class CachedOCR:
         means = diff.reshape(ty_n, self.tile, tx_n, self.tile).mean(axis=(1, 3))
         ys, xs = np.where(means > self.dirty_threshold)
         if len(xs) == 0:
+            return list(self._lines)
+
+        # Short-circuit: when >50% tiles changed (e.g. page scroll), one full-frame
+        # OCR pass is faster than multiple cropped ONNX invocations.
+        if len(xs) / max(1, tx_n * ty_n) > self.full_reocr_ratio:
+            self._prev_gray = gray
+            self._lines = ocr_lines(img)
             return list(self._lines)
 
         dirty_tiles = {(int(tx), int(ty)) for tx, ty in zip(xs, ys)}
@@ -330,9 +349,8 @@ def _tile_clusters(tiles):
 def segment(img, *, min_area=600, min_side=12, max_fraction=0.25):
     import cv2
 
-    cv = to_cv(img)
-    h_img, w_img = cv.shape[:2]
-    gray = cv2.cvtColor(cv, cv2.COLOR_BGR2GRAY)
+    gray = _to_gray(img)
+    h_img, w_img = gray.shape[:2]
     edges = cv2.Canny(gray, 40, 140)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=2)
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL,
@@ -361,14 +379,15 @@ def segment(img, *, min_area=600, min_side=12, max_fraction=0.25):
     return kept
 
 
-def match_template(img, template, *, threshold=0.8, scales=(1.0, 0.9, 1.1, 0.8, 1.2)):
-    """Grayscale multi-scale template match (3x faster than 3-channel BGR)."""
+def match_template(img, template, *, threshold=0.8,
+                   scales=(1.0, 0.9, 1.1, 0.8, 1.2), early_exit=0.95):
+    """Grayscale multi-scale template match with early exit on high confidence."""
     import cv2
 
     if not isinstance(template, Image.Image):
         template = Image.open(template)
-    big = cv2.cvtColor(to_cv(img), cv2.COLOR_BGR2GRAY)
-    tpl = cv2.cvtColor(to_cv(template), cv2.COLOR_BGR2GRAY)
+    big = _to_gray(img)
+    tpl = _to_gray(template)
     th, tw = tpl.shape[:2]
 
     best, best_score = None, threshold
@@ -383,4 +402,6 @@ def match_template(img, template, *, threshold=0.8, scales=(1.0, 0.9, 1.1, 0.8, 
                           resized.shape[0], score=round(float(maxv), 3),
                           kind="template", source="template")
             best_score = float(maxv)
+            if early_exit and best_score >= early_exit:
+                break
     return best

@@ -4,31 +4,34 @@ All primitive physical OS actions go through here. Backends implement the
 ``InputBackend`` protocol:
 
     SendInputBackend  — native Win32 SendInput (relative mouse deltas with
-                        sub-pixel accumulator, hardware scan codes,
-                        KEYEVENTF_UNICODE fallback, true WHEEL_DELTA=120)
+                        sub-pixel accumulator, hardware scan codes with
+                        KEYEVENTF_EXTENDEDKEY, UTF-16 surrogate-pair
+                        KEYEVENTF_UNICODE, true WHEEL_DELTA=120)
     HIDBridgeBackend  — abstract transport hook for USB HID hardware
-                        emulators (zero changes to upper motion/typing)
-    DryRunBackend     — logs to stderr without touching the screen
-
-Every key_down / mouse_down is tracked in an active held-input set and
-automatically released via ``hold_key`` / ``hold_mouse`` context managers
-and an ``atexit`` hook so crashes or FailSafe aborts never leave keys stuck.
+                        emulators with optional closed-loop gain calibration
+    DryRunBackend     — logs via standard logging without touching the screen
 """
 
 import atexit
 from contextlib import contextmanager
-import sys
+import logging
 import time
 from typing import Protocol, runtime_checkable
 
 from ._context import current_context
-from ._win32 import IS_WIN, ensure_dpi_aware
+from ._win32 import IS_WIN, ensure_dpi_aware, virtual_screen_rect
 
+_logger = logging.getLogger("humanops.backend")
 _WHEEL_DELTA = 120
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_SCANCODE = 0x0008
 
 
 class FailSafeAbort(RuntimeError):
-    """Raised when the cursor hits the top-left failsafe corner."""
+    """Raised when the cursor hits the top-left virtual-screen failsafe corner."""
 
 
 @runtime_checkable
@@ -47,21 +50,36 @@ class InputBackend(Protocol):
     def release_all(self) -> None: ...
 
 
-# ---- Win32 SendInput structures (imported lazily on Windows) ------------
+# ---- Win32 virtual key / extended key / UTF-16 helpers ------------------
 
 _VK_MAP = {
     "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
-    "shift": 0x10, "ctrl": 0x11, "control": 0x11, "alt": 0x12,
+    "shift": 0x10, "lshift": 0xA0, "rshift": 0xA1,
+    "ctrl": 0x11, "control": 0x11, "lctrl": 0xA2, "rctrl": 0xA3,
+    "alt": 0x12, "lalt": 0xA4, "ralt": 0xA5,
     "pause": 0x13, "caps_lock": 0x14, "esc": 0x1B, "escape": 0x1B,
-    "space": 0x20, "pageup": 0x21, "pagedown": 0x22, "end": 0x23,
-    "home": 0x24, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-    "insert": 0x2D, "delete": 0x2E, "win": 0x5B, "winleft": 0x5B,
+    "space": 0x20, " ": 0x20,
+    "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "insert": 0x2D, "delete": 0x2E, "win": 0x5B, "winleft": 0x5B, "winright": 0x5C,
     "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
     "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    ";": 0xBA, "=": 0xBB, ",": 0xBC, "-": 0xBD, ".": 0xBE, "/": 0xBF,
+    "`": 0xC0, "[": 0xDB, "\\": 0xDC, "]": 0xDD, "'": 0xDE,
+}
+
+_EXTENDED_VKS = {
+    0x21, 0x22, 0x23, 0x24,  # PageUp, PageDown, End, Home
+    0x25, 0x26, 0x27, 0x28,  # Left, Up, Right, Down
+    0x2D, 0x2E,              # Insert, Delete
+    0x5B, 0x5C,              # Left/Right Win
+    0xA3, 0xA5,              # Right Ctrl, Right Alt
 }
 
 
 def _vk_for_key(key):
+    if key == " ":
+        return 0x20
     k = key.lower()
     if k in _VK_MAP:
         return _VK_MAP[k]
@@ -73,8 +91,20 @@ def _vk_for_key(key):
     return None
 
 
+def _is_extended_vk(vk):
+    return vk in _EXTENDED_VKS
+
+
+def _utf16_code_units(text):
+    """Yield 16-bit unsigned UTF-16LE code units (handles emoji/non-BMP surrogate pairs)."""
+    raw = text.encode("utf-16-le")
+    for i in range(0, len(raw), 2):
+        yield int.from_bytes(raw[i:i + 2], "little")
+
+
 class SendInputBackend:
-    """Native Win32 SendInput backend with failsafe & sub-pixel accumulation.
+    """Native Win32 SendInput backend with multi-monitor failsafe,
+    sub-pixel accumulation, extended scan codes, and UTF-16 surrogate pairs.
 
     Falls back to pyautogui on non-Windows platforms if installed.
     """
@@ -139,13 +169,17 @@ class SendInputBackend:
         arr = (self._INPUT * len(inputs))(*inputs)
         self._u32.SendInput(len(inputs), arr, self._ctypes.sizeof(self._INPUT))
 
-    def _check_failsafe(self):
+    def _check_failsafe(self, pos=None):
+        """Check failsafe relative to virtual desktop top-left (supports negative
+        coordinates on secondary monitors positioned left/above the primary)."""
         if not self.failsafe:
-            return
-        px, py = self.position()
-        if px <= 1 and py <= 1:
+            return pos if pos is not None else self.position()
+        px, py = pos if pos is not None else self.position()
+        vx, vy, _, _ = virtual_screen_rect()
+        if px <= vx + 1 and py <= vy + 1:
             self.release_all()
-            raise FailSafeAbort("Failsafe triggered at top-left corner (0, 0)")
+            raise FailSafeAbort(f"Failsafe triggered at virtual-screen corner ({vx}, {vy})")
+        return (px, py)
 
     def _get_pg(self):
         if self._pg is None:
@@ -164,12 +198,7 @@ class SendInputBackend:
         self._u32.GetCursorPos(self._ctypes.byref(pt))
         return (float(pt.x), float(pt.y))
 
-    def move_rel(self, dx, dy):
-        self._check_failsafe()
-        if not IS_WIN:
-            px, py = self.position()
-            self._get_pg().moveTo(px + dx, py + dy)
-            return
+    def _emit_rel(self, dx, dy):
         self._rem_x += dx
         self._rem_y += dy
         ix, iy = int(round(self._rem_x)), int(round(self._rem_y))
@@ -181,20 +210,19 @@ class SendInputBackend:
         inp.union.mi = self._MOUSEINPUT(dx=ix, dy=iy, mouseData=0, dwFlags=0x0001, time=0, dwExtraInfo=0)
         self._send(inp)
 
+    def move_rel(self, dx, dy):
+        px, py = self._check_failsafe()
+        if not IS_WIN:
+            self._get_pg().moveTo(px + dx, py + dy)
+            return
+        self._emit_rel(dx, dy)
+
     def move_to(self, x, y):
-        self._check_failsafe()
+        px, py = self._check_failsafe()
         if not IS_WIN:
             self._get_pg().moveTo(x, y)
             return
-        px, py = self.position()
-        dx, dy = x - px, y - py
-        if abs(dx) <= 1.0 and abs(dy) <= 1.0:
-            self.move_rel(dx, dy)
-            return
-        ix, iy = int(round(dx)), int(round(dy))
-        inp = self._INPUT(type=0)
-        inp.union.mi = self._MOUSEINPUT(dx=ix, dy=iy, mouseData=0, dwFlags=0x0001, time=0, dwExtraInfo=0)
-        self._send(inp)
+        self._emit_rel(x - px, y - py)
 
     def mouse_down(self, button="left"):
         self._check_failsafe()
@@ -224,52 +252,65 @@ class SendInputBackend:
             if i < clicks - 1 and interval > 0:
                 time.sleep(interval)
 
+    def _key_inputs(self, key, *, key_up=False):
+        up_flag = KEYEVENTF_KEYUP if key_up else 0
+        vk = _vk_for_key(key)
+        if vk is not None:
+            scan = self._u32.MapVirtualKeyW(vk, 0)
+            flags = KEYEVENTF_SCANCODE | up_flag
+            if _is_extended_vk(vk):
+                flags |= KEYEVENTF_EXTENDEDKEY
+            inp = self._INPUT(type=1)
+            inp.union.ki = self._KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+            return [inp]
+        if len(key) == 1:
+            out = []
+            for unit in _utf16_code_units(key):
+                inp = self._INPUT(type=1)
+                inp.union.ki = self._KEYBDINPUT(
+                    wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | up_flag, time=0, dwExtraInfo=0
+                )
+                out.append(inp)
+            return out
+        return []
+
     def key_down(self, key):
         self._check_failsafe()
         self._held_keys.add(key)
         if not IS_WIN:
             self._get_pg().keyDown(key)
             return
-        vk = _vk_for_key(key)
-        if vk is not None:
-            scan = self._u32.MapVirtualKeyW(vk, 0)
-            inp = self._INPUT(type=1)
-            inp.union.ki = self._KEYBDINPUT(wVk=0, wScan=scan, dwFlags=0x0008, time=0, dwExtraInfo=0)
-            self._send(inp)
-        elif len(key) == 1:
-            inp = self._INPUT(type=1)
-            inp.union.ki = self._KEYBDINPUT(wVk=0, wScan=ord(key), dwFlags=0x0004, time=0, dwExtraInfo=0)
-            self._send(inp)
+        inps = self._key_inputs(key, key_up=False)
+        if inps:
+            self._send(*inps)
 
     def key_up(self, key):
         self._held_keys.discard(key)
         if not IS_WIN:
             self._get_pg().keyUp(key)
             return
-        vk = _vk_for_key(key)
-        if vk is not None:
-            scan = self._u32.MapVirtualKeyW(vk, 0)
-            inp = self._INPUT(type=1)
-            inp.union.ki = self._KEYBDINPUT(wVk=0, wScan=scan, dwFlags=0x0008 | 0x0002, time=0, dwExtraInfo=0)
-            self._send(inp)
-        elif len(key) == 1:
-            inp = self._INPUT(type=1)
-            inp.union.ki = self._KEYBDINPUT(wVk=0, wScan=ord(key), dwFlags=0x0004 | 0x0002, time=0, dwExtraInfo=0)
-            self._send(inp)
+        inps = self._key_inputs(key, key_up=True)
+        if inps:
+            self._send(*inps)
 
     def press(self, key):
         self.key_down(key)
         self.key_up(key)
 
     def write(self, text):
+        self._check_failsafe()
         if not IS_WIN:
             self._get_pg().write(text, interval=0)
             return
-        for ch in text:
+        for unit in _utf16_code_units(text):
             down = self._INPUT(type=1)
-            down.union.ki = self._KEYBDINPUT(wVk=0, wScan=ord(ch), dwFlags=0x0004, time=0, dwExtraInfo=0)
+            down.union.ki = self._KEYBDINPUT(
+                wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0
+            )
             up = self._INPUT(type=1)
-            up.union.ki = self._KEYBDINPUT(wVk=0, wScan=ord(ch), dwFlags=0x0004 | 0x0002, time=0, dwExtraInfo=0)
+            up.union.ki = self._KEYBDINPUT(
+                wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
+            )
             self._send(down, up)
 
     def scroll(self, notches):
@@ -299,25 +340,54 @@ class HIDBridgeBackend:
     """Pluggable transport adapter for external USB HID hardware bridges
     (e.g. RP2040 / Arduino / KVM-over-IP serial-to-HID gadgets).
 
-    Pass any ``send_event(dict)`` callable; upper-layer mouse/typing/scroll
-    algorithms work unchanged while OS sees real USB HID interrupts.
+    Supports closed-loop gain calibration when ``position_fn`` is supplied:
+    tracks actual OS cursor displacement vs sent HID deltas and adapts
+    ``gain_x``/``gain_y`` to compensate for OS pointer sensitivity/EPP.
     """
 
-    def __init__(self, send_event, *, position_fn=None):
+    def __init__(self, send_event, *, position_fn=None, closed_loop=True, alpha=0.25):
         self._send_event = send_event
         self._pos_fn = position_fn
+        self._closed_loop = bool(closed_loop and position_fn is not None)
+        self._alpha = float(alpha)
+        self._gain_x = 1.0
+        self._gain_y = 1.0
+        self._rem_x = 0.0
+        self._rem_y = 0.0
         self._last_pos = (0.0, 0.0)
         self._held_keys: set[str] = set()
         self._held_buttons: set[str] = set()
 
+    @property
+    def gain(self):
+        return (self._gain_x, self._gain_y)
+
     def position(self):
         if self._pos_fn is not None:
-            self._last_pos = tuple(self._pos_fn())
+            self._last_pos = tuple(float(v) for v in self._pos_fn())
         return self._last_pos
 
     def move_rel(self, dx, dy):
-        self._last_pos = (self._last_pos[0] + dx, self._last_pos[1] + dy)
-        self._send_event({"op": "move_rel", "dx": int(round(dx)), "dy": int(round(dy))})
+        before = self.position() if self._closed_loop else self._last_pos
+        self._rem_x += dx / self._gain_x
+        self._rem_y += dy / self._gain_y
+        ix, iy = int(round(self._rem_x)), int(round(self._rem_y))
+        if ix == 0 and iy == 0:
+            return
+        self._rem_x -= ix
+        self._rem_y -= iy
+        self._send_event({"op": "move_rel", "dx": ix, "dy": iy})
+        if self._closed_loop:
+            after = self.position()
+            obs_dx, obs_dy = after[0] - before[0], after[1] - before[1]
+            if abs(ix) >= 4 and obs_dx * ix > 0:
+                ratio = max(0.2, min(5.0, obs_dx / ix))
+                self._gain_x = self._gain_x * (1.0 - self._alpha) + ratio * self._alpha
+            if abs(iy) >= 4 and obs_dy * iy > 0:
+                ratio = max(0.2, min(5.0, obs_dy / iy))
+                self._gain_y = self._gain_y * (1.0 - self._alpha) + ratio * self._alpha
+        else:
+            self._last_pos = (self._last_pos[0] + dx, self._last_pos[1] + dy)
 
     def move_to(self, x, y):
         px, py = self.position()
@@ -367,7 +437,6 @@ class HIDBridgeBackend:
 # ---- Module-level facade (context-aware & backward compatible) ----------
 
 _default_live_backend = None
-_last_pos = (0.0, 0.0)
 
 
 def _get_live_backend():
@@ -392,12 +461,24 @@ def set_backend(backend):
     current_context().backend = backend
 
 
-def _log(action):
-    print(f"[dry] {action}", file=sys.stderr, flush=True)
+def _log_dry(action):
+    _logger.debug("[dry] %s", action)
+
+
+_log_action = _log_dry
+_log = _log_dry
+
+
+def _guard_action():
+    ctx = current_context()
+    ctx.check_cancelled()
+    ctx.check_focus()
+    return ctx
 
 
 def _record(kind, value):
-    t = current_context().trace
+    ctx = current_context()
+    t = ctx.trace
     if t is not None:
         t.append((time.monotonic(), kind, value))
 
@@ -407,100 +488,114 @@ def __getattr__(name):
         return current_context().dry_run
     if name == "trace":
         return current_context().trace
+    if name == "_last_pos":
+        return current_context().last_pos
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def position():
-    global _last_pos
-    if is_dry_run():
-        return _last_pos
-    _last_pos = _get_live_backend().position()
-    return _last_pos
+    ctx = current_context()
+    if ctx.dry_run:
+        return ctx.last_pos
+    ctx.last_pos = _get_live_backend().position()
+    return ctx.last_pos
 
 
 def move_to(x, y):
-    global _last_pos
+    ctx = _guard_action()
     _record("move", (x, y))
-    if is_dry_run():
-        _last_pos = (float(x), float(y))
-        _log(f"move_to({x:.0f}, {y:.0f})")
+    if ctx.dry_run:
+        ctx.last_pos = (float(x), float(y))
+        _log_dry(f"move_to({x:.0f}, {y:.0f})")
         return
     _get_live_backend().move_to(x, y)
-    _last_pos = (float(x), float(y))
+    ctx.last_pos = (float(x), float(y))
 
 
 def move_rel(dx, dy):
-    global _last_pos
-    nx, ny = _last_pos[0] + dx, _last_pos[1] + dy
+    ctx = _guard_action()
+    nx, ny = ctx.last_pos[0] + dx, ctx.last_pos[1] + dy
     _record("move", (nx, ny))
-    if is_dry_run():
-        _last_pos = (nx, ny)
-        _log(f"move_rel({dx:.1f}, {dy:.1f})")
+    if ctx.dry_run:
+        ctx.last_pos = (nx, ny)
+        _log_dry(f"move_rel({dx:.1f}, {dy:.1f})")
         return
     _get_live_backend().move_rel(dx, dy)
-    _last_pos = (nx, ny)
+    ctx.last_pos = (nx, ny)
 
 
 def mouse_down(button="left"):
+    ctx = _guard_action()
     _record("mouse_down", button)
-    if is_dry_run():
-        _log(f"mouse_down({button!r})")
+    if ctx.dry_run:
+        _log_dry(f"mouse_down({button!r})")
         return
     _get_live_backend().mouse_down(button)
 
 
 def mouse_up(button="left"):
+    ctx = current_context()
     _record("mouse_up", button)
-    if is_dry_run():
-        _log(f"mouse_up({button!r})")
+    if ctx.dry_run:
+        _log_dry(f"mouse_up({button!r})")
         return
     _get_live_backend().mouse_up(button)
 
 
 def click(button="left", clicks=1, interval=0.0):
-    _record("click", (*_last_pos, button))
-    if is_dry_run():
-        _log(f"click({button!r}, clicks={clicks})")
+    ctx = _guard_action()
+    _record("click", (*ctx.last_pos, button))
+    if ctx.dry_run:
+        _log_dry(f"click({button!r}, clicks={clicks})")
         return
     _get_live_backend().click(button, clicks=clicks, interval=interval)
 
 
 def key_down(key):
-    _record("key_down", key)
-    if is_dry_run():
-        _log(f"key_down({key!r})")
+    ctx = _guard_action()
+    shown = "***" if ctx.redact else key
+    _record("key_down", shown)
+    if ctx.dry_run:
+        _log_dry(f"key_down({shown!r})")
         return
     _get_live_backend().key_down(key)
 
 
 def key_up(key):
-    _record("key_up", key)
-    if is_dry_run():
-        _log(f"key_up({key!r})")
+    ctx = current_context()
+    shown = "***" if ctx.redact else key
+    _record("key_up", shown)
+    if ctx.dry_run:
+        _log_dry(f"key_up({shown!r})")
         return
     _get_live_backend().key_up(key)
 
 
 def press(key):
-    _record("press", key)
-    if is_dry_run():
-        _log(f"press({key!r})")
+    ctx = _guard_action()
+    shown = "***" if ctx.redact else key
+    _record("press", shown)
+    if ctx.dry_run:
+        _log_dry(f"press({shown!r})")
         return
     _get_live_backend().press(key)
 
 
 def write(text):
-    _record("write", text)
-    if is_dry_run():
-        _log(f"write({text!r})")
+    ctx = _guard_action()
+    shown = "***" if ctx.redact else text
+    _record("write", shown)
+    if ctx.dry_run:
+        _log_dry(f"write({shown!r})")
         return
     _get_live_backend().write(text)
 
 
 def scroll(notches):
+    ctx = _guard_action()
     _record("scroll", notches)
-    if is_dry_run():
-        _log(f"scroll({notches})")
+    if ctx.dry_run:
+        _log_dry(f"scroll({notches})")
         return
     _get_live_backend().scroll(notches)
 

@@ -1,11 +1,12 @@
-"""Locator layer: where to act, with single-frame reuse, closed-loop action
-verification, and Agent-ready ScreenMap serialization."""
+"""Locator layer: pluggable Finder registry, single-frame reuse, parallel
+multi-engine locate_all, safe closed-loop act_and_verify, and Agent ScreenMap."""
 
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import logging
-import sys
 import time
+from typing import Protocol, runtime_checkable
 import numpy as np
 
 from . import layout as _layout, uia_bridge, vision
@@ -14,12 +15,21 @@ from ._win32 import virtual_screen_rect
 from .wait import human_wait_for
 
 __all__ = [
-    "Target", "Frame", "ActionResult", "ScreenMap",
+    "Target", "Frame", "ActionResult", "ScreenMap", "Finder",
     "Locator", "locate", "locate_until", "act_and_verify", "debug_png",
 ]
 
 _log = logging.getLogger("humanops.locate")
 _BROWSER_HINTS = ("chrome", "edge", "firefox", "browser", "浏览器", "chromium")
+
+
+@runtime_checkable
+class Finder(Protocol):
+    """Pluggable element finder strategy for ``Locator.register_finder``."""
+
+    name: str
+
+    def find(self, query: str, frame: "Frame", locator: "Locator", **kwargs) -> Target | None: ...
 
 
 @dataclass
@@ -82,7 +92,14 @@ class Locator:
         self._uia_budget = 3.0
         self._hint_shown = False
         self._omni = None
+        self._custom_finders: list[tuple[int, Finder]] = []
         self._stats = {"calls": 0, "hits": Counter(), "miss": 0, "seconds": 0.0}
+
+    def register_finder(self, finder: Finder, *, priority: int = 50):
+        """Register a custom ``Finder`` strategy (lower priority runs earlier;
+        built-in UIA=10, OCR=20, OmniCaption=30, Template=40)."""
+        self._custom_finders.append((int(priority), finder))
+        self._custom_finders.sort(key=lambda item: item[0])
 
     @property
     def omni(self):
@@ -96,7 +113,6 @@ class Locator:
 
     @property
     def stats(self):
-        """Read-only telemetry snapshot (fixes v0.1 attribute/method shadowing)."""
         s = dict(self._stats)
         s["hits"] = dict(self._stats["hits"])
         return s
@@ -126,31 +142,57 @@ class Locator:
                 return hit[0]
 
             frame = None
+
+            def _ensure_frame():
+                nonlocal frame
+                if frame is None:
+                    frame = self._capture_frame()
+                return frame
+
             target = None
-            if use_uia and uia_bridge.available():
+            # Run custom finders with priority < 10 before built-ins
+            for prio, finder in self._custom_finders:
+                if prio >= 10:
+                    break
+                f = _ensure_frame()
+                if f is not None:
+                    target = finder.find(query, f, self, anchor=anchor, dx=dx, dy=dy)
+                    if target is not None:
+                        break
+
+            if target is None and use_uia and uia_bridge.available():
                 target = self._uia_find(query)
             if target is None and use_ocr:
-                frame = self._capture_frame()
-                if frame is not None:
-                    target = self._ocr_find(query, frame, anchor=anchor, dx=dx, dy=dy)
+                f = _ensure_frame()
+                if f is not None:
+                    target = self._ocr_find(query, f, anchor=anchor, dx=dx, dy=dy)
             if target is None and use_omni_caption:
-                if frame is None:
-                    frame = self._capture_frame()
-                if frame is not None:
-                    target = self._omni_caption_find(query, frame)
+                f = _ensure_frame()
+                if f is not None:
+                    target = self._omni_caption_find(query, f)
             if target is not None and use_omni:
-                if frame is None:
-                    frame = self._capture_frame()
-                if frame is not None:
-                    target = self._omni_confirm(target, frame)
+                f = _ensure_frame()
+                if f is not None:
+                    target = self._omni_confirm(target, f)
             if target is None and use_template:
-                if frame is None:
-                    frame = self._capture_frame()
-                if frame is not None:
-                    target = vision.match_template(frame.img, use_template)
+                f = _ensure_frame()
+                if f is not None:
+                    target = vision.match_template(f.img, use_template)
                     if target:
-                        ox, oy = frame.origin
+                        ox, oy = f.origin
                         target = target.offset(ox, oy)
+
+            # Run custom fallback finders (priority >= 10)
+            if target is None:
+                for prio, finder in self._custom_finders:
+                    if prio < 10:
+                        continue
+                    f = _ensure_frame()
+                    if f is not None:
+                        target = finder.find(query, f, self, anchor=anchor, dx=dx, dy=dy)
+                        if target is not None:
+                            break
+
             if target:
                 self._cache_put(key, target)
                 self._stats["hits"][target.source] += 1
@@ -161,30 +203,49 @@ class Locator:
             self._stats["seconds"] += time.monotonic() - t0
 
     def locate_all(self, *, include_contours=None, include_omni=True,
-                   caption=False, frame=None):
+                   caption=False, frame=None, parallel=True):
         if frame is None:
             frame = self._capture_frame()
         if frame is None:
             return []
         ox, oy = frame.origin
-        found = list(uia_bridge.dump(self.window_title)) if uia_bridge.available() else []
 
-        omni_covered = False
-        if include_omni and self.omni:
+        def _run_uia():
+            return list(uia_bridge.dump(self.window_title)) if uia_bridge.available() else []
+
+        def _run_omni():
+            if not (include_omni and self.omni):
+                return (False, [])
             try:
                 omni_targets = self.omni.detect(frame.img)
                 if caption:
                     omni_targets = self.omni.caption(frame.img, omni_targets)
-                for t in omni_targets:
-                    found.append(t.offset(ox, oy))
-                omni_covered = True
+                return (True, [t.offset(ox, oy) for t in omni_targets])
             except Exception as exc:
                 _log.warning("OmniParser failed, falling back to contours: %s", exc)
-                omni_covered = False
+                return (False, [])
+
+        def _run_ocr():
+            return self._ocr_cache.ocr(frame.img)
+
+        if parallel:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_uia = pool.submit(_run_uia)
+                f_omni = pool.submit(_run_omni)
+                f_ocr = pool.submit(_run_ocr)
+                found = f_uia.result()
+                omni_covered, omni_hits = f_omni.result()
+                ocr_res = f_ocr.result()
+        else:
+            found = _run_uia()
+            omni_covered, omni_hits = _run_omni()
+            ocr_res = _run_ocr()
+
+        found.extend(omni_hits)
         if include_contours is None:
             include_contours = not omni_covered
 
-        for text, x, y, w, h, conf in self._ocr_cache.ocr(frame.img):
+        for text, x, y, w, h, conf in ocr_res:
             t = Target(x + ox, y + oy, w, h, score=float(conf), kind="text",
                        label=text, source="ocr")
             if not any(k.contains(t, fraction=0.5) for k in found):
@@ -270,9 +331,10 @@ class Locator:
 
         if hit is None and not self._hint_shown and self._looks_like_browser():
             self._hint_shown = True
-            print("[humanops] 浏览器窗口 UIA 无结果——Chromium 可能未暴露页面元素。"
-                  "用 --force-renderer-accessibility 启动浏览器后重试，或依赖 OCR 分支。",
-                  file=sys.stderr, flush=True)
+            _log.info(
+                "Browser window UIA returned no hit; consider launching with "
+                "--force-renderer-accessibility or relying on OCR."
+            )
 
         if hit is None or self._verify_hit(hit, query):
             return hit
@@ -289,15 +351,10 @@ class Locator:
         for t in candidates:
             if anchor is None:
                 return t.offset(ox, oy)
-            # Label *t* came from this fresh frame's OCR; *hit* is the
-            # neighbouring control (often an empty input box), so return it
-            # directly without expecting the label text inside the input box.
             return vision._anchor_neighbour(t, anchor, dx, dy).offset(ox, oy)
         return None
 
     def _verify_hit(self, target, query):
-        """Crop around *target* relative to virtual screen bounds (supports
-        multi-monitor negative coordinates) and confirm *query* text exists."""
         try:
             vx, vy, vw, vh = virtual_screen_rect()
             pad = max(8, target.h // 2)
@@ -327,16 +384,22 @@ class Locator:
 
 
 def act_and_verify(target, action_fn, *, settle=0.25, pixel_threshold=2.0,
-                   retries=1, pad=24, expect=None):
-    """Closed-loop execution primitive: snapshot local region before *action_fn*,
-    execute, wait *settle*, then verify either *expect()* predicate or visible
-    local pixel change (retrying up to *retries* times on no-op)."""
-    vx, vy, vw, vh = virtual_screen_rect()
-    l = max(vx, target.x - pad)
-    t_ = max(vy, target.y - pad)
-    r = min(vx + vw, target.x + target.w + pad)
-    b = min(vy + vh, target.y + target.h + pad)
-    box = (l, t_, r, b)
+                   retries=0, pad=24, verify_region=None, expect=None):
+    """Closed-loop execution primitive.
+
+    Defaults to ``retries=0`` so non-idempotent clicks (e.g. form submit) are
+    never blindly repeated when visual feedback occurs outside the target box.
+    Pass ``verify_region=(l, t, r, b)`` to monitor a wider or separate region.
+    """
+    if verify_region is not None:
+        box = tuple(int(v) for v in verify_region)
+    else:
+        vx, vy, vw, vh = virtual_screen_rect()
+        l = max(vx, target.x - pad)
+        t_ = max(vy, target.y - pad)
+        r = min(vx + vw, target.x + target.w + pad)
+        b = min(vy + vh, target.y + target.h + pad)
+        box = (l, t_, r, b)
 
     last_diff = 0.0
     for attempt in range(1, retries + 2):

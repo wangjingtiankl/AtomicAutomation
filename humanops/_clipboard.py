@@ -16,20 +16,21 @@ def _open_clipboard_with_retry(u32, retries=5, base_delay=0.02):
 
 
 def get_text(*, retries=5):
-    """Read current Unicode clipboard text, or None if unavailable."""
-    try:
-        import pyperclip
-
-        return pyperclip.paste()
-    except Exception:
-        pass
+    """Read current Unicode clipboard text, or None if unavailable/non-text."""
     if not IS_WIN:
-        return None
+        try:
+            import pyperclip
+
+            return pyperclip.paste()
+        except Exception:
+            return None
     import ctypes
 
     CF_UNICODETEXT = 13
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     u32 = ctypes.WinDLL("user32", use_last_error=True)
+    if not u32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+        return None
     _open_clipboard_with_retry(u32, retries=retries)
     try:
         handle = u32.GetClipboardData(CF_UNICODETEXT)
@@ -119,5 +120,10 @@ def temporary_clipboard(text, *, exclude_history=False, restore=True):
         if restore and prev is not None:
             try:
                 copy_text(prev, exclude_history=False)
+            except Exception:
+                pass
+        elif exclude_history:
+            try:
+                copy_text("", exclude_history=True)
             except Exception:
                 pass
